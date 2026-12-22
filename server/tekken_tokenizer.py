@@ -204,7 +204,13 @@ class TekkenTokenizer:
                                 function=FunctionCall(name=name, arguments=args),
                             )
                         )
-                mc_msgs.append(AssistantMessage(content=content or "", tool_calls=mc_tcs))
+                if content is None:
+                    content = ""
+                # mistral_common rejects assistant messages with neither content nor tool_calls
+                # (e.g. a turn cancelled after reasoning tokens, before any text). Skip them.
+                if not str(content).strip() and not mc_tcs:
+                    continue
+                mc_msgs.append(AssistantMessage(content=content, tool_calls=mc_tcs))
             elif role == "tool":
                 mc_msgs.append(
                     ToolMessage(
