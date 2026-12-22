@@ -937,6 +937,17 @@ void NemoChonkEngine::run_prefill_dense_linear(
     launch_linear(lt_handle_, X_bf16, W, Y, scratch_.w_dequant, scratch_.w_dequant_bytes, M, accumulate_y, stream);
 }
 
+namespace {
+// Decode batches up to R=32 rows (MTP K=3 x up to 8 streams) use the MXFP4 GDP copy when
+// GDP_QUANT=mxfp4; prefill chunks keep the MXFP8 main weights (Track B cuBLASLt).
+const LinearWeight& gdp_wqkv_for_rows(const GdpLayerWeights& gdp, int M) {
+    return (M <= 32 && gdp.wqkv_gate_mx4.data != nullptr) ? gdp.wqkv_gate_mx4 : gdp.wqkv_gate;
+}
+const LinearWeight& gdp_wo_for_rows(const GdpLayerWeights& gdp, int M) {
+    return (M <= 32 && gdp.wo_mx4.data != nullptr) ? gdp.wo_mx4 : gdp.wo;
+}
+} // namespace
+
 void NemoChonkEngine::run_gdp_layer(
     const GdpLayerWeights& gdp,
     int gdp_idx,
@@ -949,7 +960,9 @@ void NemoChonkEngine::run_gdp_layer(
     auto& st = slots_[slot_idx];
 
     // 1. Stacked [wq(3072), wk(9216), wv(4608), wo_gate(1536)] projection
-    run_prefill_dense_linear(normed_in, nullptr, nullptr, gdp.wqkv_gate, 8,
+    const LinearWeight& gdp_wqkv = gdp_wqkv_for_rows(gdp, T);
+    const LinearWeight& gdp_wo   = gdp_wo_for_rows(gdp, T);
+    run_prefill_dense_linear(normed_in, nullptr, nullptr, gdp_wqkv, 8,
                              scratch_.gdp_qkv_gate, T, false, main_stream_);
 
     // 2. Stacked [w_decay(24), w_beta(72)] projection (BF16)
@@ -1000,19 +1013,19 @@ void NemoChonkEngine::run_gdp_layer(
 
     // 5. Fused RMSNormGated(norm_before_gate=False) + 6. Output projection wo [3072, 1536]
     if (T > 16 && (dense_prefill_mx8_mask_ & 4) != 0 && (dense_prefill_fuse_mask_ & 4) != 0 &&
-        gdp.wo.scale_lt != nullptr && scratch_.act_fp8 != nullptr &&
-        check_mxfp8_lt_plan(lt_handle_, T, gdp.wo.N, gdp.wo.K, false)) {
+        gdp_wo.scale_lt != nullptr && scratch_.act_fp8 != nullptr &&
+        check_mxfp8_lt_plan(lt_handle_, T, gdp_wo.N, gdp_wo.K, false)) {
         launch_gdp_gated_rmsnorm_to_mxfp8_lt(
             scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + 16896, 18432,
             gdp.o_norm, scratch_.act_fp8, scratch_.act_scale_lt,
             T, 24, 64, weights_.cfg.norm_eps, main_stream_);
         launch_cublaslt_mxfp8_gemm(
-            lt_handle_, scratch_.act_fp8, scratch_.act_scale_lt, gdp.wo, out, T, false, main_stream_);
+            lt_handle_, scratch_.act_fp8, scratch_.act_scale_lt, gdp_wo, out, T, false, main_stream_);
     } else {
         launch_gdp_gated_rmsnorm(
             scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + 16896, 18432,
             gdp.o_norm, scratch_.gdp_norm_out, T, 24, 64, weights_.cfg.norm_eps, main_stream_);
-        run_prefill_dense_linear(scratch_.gdp_norm_out, nullptr, nullptr, gdp.wo, 4,
+        run_prefill_dense_linear(scratch_.gdp_norm_out, nullptr, nullptr, gdp_wo, 4,
                                  out, T, false, main_stream_);
     }
 }
@@ -1028,7 +1041,9 @@ void NemoChonkEngine::run_gdp_layer_lanes(
     __nv_bfloat16* out)
 {
     // Share wqkv_gate & w_decay_beta weight reads across ALL packed multi-stream verify rows!
-    launch_linear(lt_handle_, normed_in, gdp.wqkv_gate, scratch_.gdp_qkv_gate,
+    const LinearWeight& gdp_wqkv = gdp_wqkv_for_rows(gdp, total_rows);
+    const LinearWeight& gdp_wo   = gdp_wo_for_rows(gdp, total_rows);
+    launch_linear(lt_handle_, normed_in, gdp_wqkv, scratch_.gdp_qkv_gate,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
     launch_linear(lt_handle_, normed_in, gdp.w_decay_beta, scratch_.gdp_dec_beta,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
@@ -1060,7 +1075,7 @@ void NemoChonkEngine::run_gdp_layer_lanes(
         scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + 16896, 18432,
         gdp.o_norm, scratch_.gdp_norm_out, total_rows, 24, 64, weights_.cfg.norm_eps, main_stream_);
 
-    launch_linear(lt_handle_, scratch_.gdp_norm_out, gdp.wo, out,
+    launch_linear(lt_handle_, scratch_.gdp_norm_out, gdp_wo, out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
 }
 
@@ -1709,7 +1724,9 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
             NC_CUDA_CHECK(cudaEventRecord(moe_done_ev_, moe_stream_));
         }
         if (blk.spec.mixer == MixerType::GDP) {
-            launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.wqkv_gate, scratch_.gdp_qkv_gate,
+            const LinearWeight& gdp_wqkv = gdp_wqkv_for_rows(blk.gdp, total_rows);
+            const LinearWeight& gdp_wo   = gdp_wo_for_rows(blk.gdp, total_rows);
+            launch_linear(lt_handle_, scratch_.normed_a, gdp_wqkv, scratch_.gdp_qkv_gate,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
             launch_linear(lt_handle_, scratch_.normed_a, blk.gdp.w_decay_beta, scratch_.gdp_dec_beta,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
@@ -1724,7 +1741,7 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
             launch_gdp_gated_rmsnorm(
                 scratch_.gdp_attn_out, scratch_.gdp_qkv_gate + 16896, 18432,
                 blk.gdp.o_norm, scratch_.gdp_norm_out, total_rows, 24, 64, cfg.norm_eps, main_stream_);
-            launch_linear(lt_handle_, scratch_.gdp_norm_out, blk.gdp.wo, scratch_.mixer_out,
+            launch_linear(lt_handle_, scratch_.gdp_norm_out, gdp_wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         } else {
             const auto& smqa = blk.smqa;

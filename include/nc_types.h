@@ -118,6 +118,8 @@ struct GdpLayerWeights {
     LinearWeight wqkv_gate;     // Stacked [wq(3072), wk(9216), wv(4608), wo_gate(1536)] -> [18432, 3072]
     LinearWeight w_decay_beta;  // Stacked [w_decay(24), w_beta(72)] -> [96, 3072] (always BF16)
     LinearWeight wo;            // [3072, 1536]
+    LinearWeight wqkv_gate_mx4; // Optional MXFP4 decode copy (GDP_QUANT=mxfp4; main MXFP8 kept for Track B prefill)
+    LinearWeight wo_mx4;        // Optional MXFP4 decode copy (GDP_QUANT=mxfp4)
     __nv_bfloat16* conv_weight = nullptr; // Stacked [q_conv(3072), k_conv(9216), v_conv(4608)] x 4 -> [16896, 4]
     __nv_bfloat16* A_log       = nullptr; // [24]
     __nv_bfloat16* dt_bias     = nullptr; // [24]

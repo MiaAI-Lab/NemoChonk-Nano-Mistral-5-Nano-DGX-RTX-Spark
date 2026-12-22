@@ -50,7 +50,7 @@ HF_CACHE_DIR="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"
 DEFAULT_MODEL_DIR="${DEFAULT_MODEL_DIR:-${HOME}/models/hf/NemoChonk-Nano-95B-A7B-Preview}"
 MODEL_NAME="${MODEL_NAME:-NemoChonk-Nano}"
 
-GDP_QUANT="${GDP_QUANT:-mxfp8}"          # bf16 | mxfp8 (recommended) | mxfp4 (max speed on Spark)
+GDP_QUANT="${GDP_QUANT:-mxfp8}"          # bf16 | mxfp8 (recommended) | mxfp4 (MXFP4 decode, MXFP8 prefill)
 TRUNK_QUANT="${TRUNK_QUANT:-mxfp8}"      # bf16 | mxfp8 (recommended) | mxfp4 (max speed on Spark)
 LM_HEAD_QUANT="${LM_HEAD_QUANT:-mxfp8}"  # bf16 | mxfp8
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-524288}"     # 512k context per slot (shared dynamic Paged FP8 KV+Idx pool)

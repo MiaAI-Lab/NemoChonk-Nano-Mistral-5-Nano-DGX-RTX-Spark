@@ -1730,7 +1730,7 @@ __global__ void gemv_mxfp8_tc_v2_kernel(
     }
 }
 
-template <bool ACCUM, bool F32_OUT = false>
+template <int M_TILES, bool ACCUM, bool F32_OUT = false>
 __global__ void gemv_mxfp4_tc_kernel(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W_data,
@@ -1738,6 +1738,7 @@ __global__ void gemv_mxfp4_tc_kernel(
     void* __restrict__ Y_ptr,
     int M, int N, int K)
 {
+    static_assert(M_TILES == 1 || M_TILES == 2, "M_TILES must be 1 or 2");
     int tid    = threadIdx.x;
     int warp   = tid >> 5;
     int lane   = tid & 31;
@@ -1747,11 +1748,13 @@ __global__ void gemv_mxfp4_tc_kernel(
     if (n_base >= N) return;
 
     // BK = 256 -> 128 contiguous bytes of packed MXFP4 per row (8 MX blocks = 1 full 128B L2 line!)
-    __shared__ __nv_bfloat16 s_A[16][264]; // 8,448 B (stride 264 bank-conflict-free)
+    __shared__ __nv_bfloat16 s_A[M_TILES * 16][264]; // 8,448 B per 16-row tile (stride 264 bank-conflict-free)
     __shared__ uint8_t       s_W[32][144]; // 4,608 B (stride 144 B = 36 banks -> 0-conflict 16B-aligned!)
     __shared__ float         s_S[32][8];   // 1,024 B (32 rows x 8 UE8M0 scales)
 
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float d0[M_TILES], d1[M_TILES], d2[M_TILES], d3[M_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) { d0[mt] = d1[mt] = d2[mt] = d3[mt] = 0.0f; }
     const int num_blocks_k = K / 32;
 
     int w_row_half = tid >> 3; // 0..15 (8 consecutive threads load 128 contiguous bytes!)
@@ -1763,9 +1766,9 @@ __global__ void gemv_mxfp4_tc_kernel(
         int bk0 = k0 >> 5;
         int n_blocks = (bk0 + 8 <= num_blocks_k) ? 8 : (num_blocks_k - bk0);
 
-        // 1. Coalesced load of s_A[0..15][0..255] (4 iterations of 128 threads)
+        // 1. Coalesced load of s_A[0..M_TILES*16-1][0..255] (4 iterations per 16-row tile)
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
+        for (int p = 0; p < M_TILES * 4; ++p) {
             int am = p * 4 + a_row_q;
             if (am < M && (k0 + a_col_u4 * 8) < K) {
                 const uint4* a_ptr = reinterpret_cast<const uint4*>(
@@ -1801,7 +1804,7 @@ __global__ void gemv_mxfp4_tc_kernel(
         }
         __syncthreads();
 
-        // 4. Execute 8 consecutive BK=32 MXFP4 blocks (16 m16n8k16 Tensor Core MMAs!)
+        // 4. Execute 8 consecutive BK=32 MXFP4 blocks (16 m16n8k16 Tensor Core MMAs per M tile!)
         int n_loc = warp * 8 + g;
         #pragma unroll
         for (int b = 0; b < 8; ++b) {
@@ -1809,21 +1812,26 @@ __global__ void gemv_mxfp4_tc_kernel(
                 int kb = b * 32;
                 int wb = b * 16;
                 float sc = s_S[n_loc][b];
-                uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(&s_A[g    ][kb + 2 * t     ]);
-                uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(&s_A[g + 8][kb + 2 * t     ]);
-                uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(&s_A[g    ][kb + 2 * t +  8]);
-                uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(&s_A[g + 8][kb + 2 * t +  8]);
                 uint32_t b0_lo = decode_fp4x2_to_bf162_u32(s_W[n_loc][wb + t     ], sc);
                 uint32_t b1_lo = decode_fp4x2_to_bf162_u32(s_W[n_loc][wb + t +  4], sc);
-                mma_m16n8k16_bf16(d0, d1, d2, d3, a0_lo, a1_lo, a2_lo, a3_lo, b0_lo, b1_lo);
-
-                uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(&s_A[g    ][kb + 2 * t + 16]);
-                uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(&s_A[g + 8][kb + 2 * t + 16]);
-                uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(&s_A[g    ][kb + 2 * t + 24]);
-                uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(&s_A[g + 8][kb + 2 * t + 24]);
                 uint32_t b0_hi = decode_fp4x2_to_bf162_u32(s_W[n_loc][wb + t +  8], sc);
                 uint32_t b1_hi = decode_fp4x2_to_bf162_u32(s_W[n_loc][wb + t + 12], sc);
-                mma_m16n8k16_bf16(d0, d1, d2, d3, a0_hi, a1_hi, a2_hi, a3_hi, b0_hi, b1_hi);
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    int r0 = mt * 16 + g;
+                    int r1 = r0 + 8;
+                    uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(&s_A[r0][kb + 2 * t     ]);
+                    uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(&s_A[r1][kb + 2 * t     ]);
+                    uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(&s_A[r0][kb + 2 * t +  8]);
+                    uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(&s_A[r1][kb + 2 * t +  8]);
+                    mma_m16n8k16_bf16(d0[mt], d1[mt], d2[mt], d3[mt], a0_lo, a1_lo, a2_lo, a3_lo, b0_lo, b1_lo);
+
+                    uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(&s_A[r0][kb + 2 * t + 16]);
+                    uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(&s_A[r1][kb + 2 * t + 16]);
+                    uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(&s_A[r0][kb + 2 * t + 24]);
+                    uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(&s_A[r1][kb + 2 * t + 24]);
+                    mma_m16n8k16_bf16(d0[mt], d1[mt], d2[mt], d3[mt], a0_hi, a1_hi, a2_hi, a3_hi, b0_hi, b1_hi);
+                }
             }
         }
         __syncthreads();
@@ -1834,20 +1842,36 @@ __global__ void gemv_mxfp4_tc_kernel(
         if constexpr (F32_OUT) {
             float* Y = reinterpret_cast<float*>(Y_ptr);
             if (col + 1 < N) {
-                if (g < M)     *reinterpret_cast<float2*>(&Y[static_cast<int64_t>(g)     * N + col]) = make_float2(d0, d1);
-                if (g + 8 < M) *reinterpret_cast<float2*>(&Y[static_cast<int64_t>(g + 8) * N + col]) = make_float2(d2, d3);
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    int r0 = mt * 16 + g, r1 = r0 + 8;
+                    if (r0 < M) *reinterpret_cast<float2*>(&Y[static_cast<int64_t>(r0) * N + col]) = make_float2(d0[mt], d1[mt]);
+                    if (r1 < M) *reinterpret_cast<float2*>(&Y[static_cast<int64_t>(r1) * N + col]) = make_float2(d2[mt], d3[mt]);
+                }
             } else if (col < N) {
-                if (g < M)     Y[static_cast<int64_t>(g)     * N + col] = d0;
-                if (g + 8 < M) Y[static_cast<int64_t>(g + 8) * N + col] = d2;
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    int r0 = mt * 16 + g, r1 = r0 + 8;
+                    if (r0 < M) Y[static_cast<int64_t>(r0) * N + col] = d0[mt];
+                    if (r1 < M) Y[static_cast<int64_t>(r1) * N + col] = d2[mt];
+                }
             }
         } else {
             __nv_bfloat16* Y = reinterpret_cast<__nv_bfloat16*>(Y_ptr);
             if (col + 1 < N) {
-                if (g < M)     *reinterpret_cast<__nv_bfloat162*>(&Y[static_cast<int64_t>(g)     * N + col]) = __floats2bfloat162_rn(d0, d1);
-                if (g + 8 < M) *reinterpret_cast<__nv_bfloat162*>(&Y[static_cast<int64_t>(g + 8) * N + col]) = __floats2bfloat162_rn(d2, d3);
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    int r0 = mt * 16 + g, r1 = r0 + 8;
+                    if (r0 < M) *reinterpret_cast<__nv_bfloat162*>(&Y[static_cast<int64_t>(r0) * N + col]) = __floats2bfloat162_rn(d0[mt], d1[mt]);
+                    if (r1 < M) *reinterpret_cast<__nv_bfloat162*>(&Y[static_cast<int64_t>(r1) * N + col]) = __floats2bfloat162_rn(d2[mt], d3[mt]);
+                }
             } else if (col < N) {
-                if (g < M)     Y[static_cast<int64_t>(g)     * N + col] = __float2bfloat16(d0);
-                if (g + 8 < M) Y[static_cast<int64_t>(g + 8) * N + col] = __float2bfloat16(d2);
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    int r0 = mt * 16 + g, r1 = r0 + 8;
+                    if (r0 < M) Y[static_cast<int64_t>(r0) * N + col] = __float2bfloat16(d0[mt]);
+                    if (r1 < M) Y[static_cast<int64_t>(r1) * N + col] = __float2bfloat16(d2[mt]);
+                }
             }
         }
     } else {
@@ -1863,10 +1887,14 @@ __global__ void gemv_mxfp4_tc_kernel(
                 }
             }
         };
-        store_val(g,     col,     d0);
-        store_val(g,     col + 1, d1);
-        store_val(g + 8, col,     d2);
-        store_val(g + 8, col + 1, d3);
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            int r0 = mt * 16 + g, r1 = r0 + 8;
+            store_val(r0, col,     d0[mt]);
+            store_val(r0, col + 1, d1[mt]);
+            store_val(r1, col,     d2[mt]);
+            store_val(r1, col + 1, d3[mt]);
+        }
     }
 }
 
@@ -2535,7 +2563,7 @@ void launch_linear(
         (W.mode == WeightQuantMode::MXFP8 && M <= 32) ||
         (is_int4_quant(W.mode) && M <= 32) ||
         (W.mode == WeightQuantMode::BF16  && ((M <= 16 && (W.K % 8 == 0)) || (M <= 32 && (W.K % 16 == 0) && env_dense_bf16_tc()))) ||
-        (W.mode == WeightQuantMode::MXFP4 && M <= 16);
+        (W.mode == WeightQuantMode::MXFP4 && M <= 32);
 
     if (use_custom) {
         const int warps = (W.N <= 192) ? 1 : ((W.N <= 512) ? 2 : 4);
@@ -2610,8 +2638,13 @@ void launch_linear(
                 else              gemv_mxfp4_kernel<4, false><<<grid, warps * 32, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
             } else {
                 int tc_grid = (W.N + 31) / 32;
-                if (accumulate_y) gemv_mxfp4_tc_kernel<true, false><<<tc_grid, 128, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
-                else              gemv_mxfp4_tc_kernel<false, false><<<tc_grid, 128, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
+                if (M <= 16) {
+                    if (accumulate_y) gemv_mxfp4_tc_kernel<1, true, false><<<tc_grid, 128, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
+                    else              gemv_mxfp4_tc_kernel<1, false, false><<<tc_grid, 128, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
+                } else {
+                    if (accumulate_y) gemv_mxfp4_tc_kernel<2, true, false><<<tc_grid, 128, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
+                    else              gemv_mxfp4_tc_kernel<2, false, false><<<tc_grid, 128, 0, stream>>>(X, static_cast<const uint8_t*>(W.data), W.scale, Y, M, W.N, W.K);
+                }
             }
         }
         return;
@@ -2854,7 +2887,7 @@ void launch_linear_f32_out(
 
     const int warps = (W.N <= 192) ? 1 : ((W.N <= 512) ? 2 : 4);
     int grid = (W.N + warps - 1) / warps;
-    const int step_m = (W.mode == WeightQuantMode::MXFP8 || is_int4_quant(W.mode) || (W.mode == WeightQuantMode::BF16 && bf16_tc_max == 32)) ? 32 : 16;
+    const int step_m = (W.mode == WeightQuantMode::MXFP8 || W.mode == WeightQuantMode::MXFP4 || is_int4_quant(W.mode) || (W.mode == WeightQuantMode::BF16 && bf16_tc_max == 32)) ? 32 : 16;
     for (int m0 = 0; m0 < M; m0 += step_m) {
         int mb = std::min(step_m, M - m0);
         const __nv_bfloat16* xm = X + static_cast<int64_t>(m0) * W.K;
@@ -2889,7 +2922,8 @@ void launch_linear_f32_out(
         } else {
             if (mb == 1)      gemv_mxfp4_kernel<1, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
             else if (mb == 2) gemv_mxfp4_kernel<4, false, true><<<grid, warps * 32, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
-            else              gemv_mxfp4_tc_kernel<false, true><<<(W.N + 31) / 32, 128, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
+            else if (mb <= 16) gemv_mxfp4_tc_kernel<1, false, true><<<(W.N + 31) / 32, 128, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
+            else              gemv_mxfp4_tc_kernel<2, false, true><<<(W.N + 31) / 32, 128, 0, stream>>>(xm, static_cast<const uint8_t*>(W.data), W.scale, ym, mb, W.N, W.K);
         }
     }
 }

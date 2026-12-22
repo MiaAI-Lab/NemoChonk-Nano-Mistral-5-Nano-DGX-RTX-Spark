@@ -812,12 +812,24 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         blk.attn_res.retention_logit = upload_tensor<__nv_bfloat16>(arc, w, mpfx + ".attention_connection.writer.discount.retention_logit", stream);
 
         if (spec.mixer == MixerType::GDP) {
+            // GDP_QUANT=mxfp4: keep MXFP8 main weights for prefill and keep an MXFP4 copy for
+            // decode batches up to R=32 rows (M_TILES=1/2 custom TC GEMV).
+            const bool gdp_dual_mx4 = (rt.gdp_quant == WeightQuantMode::MXFP4);
+            const WeightQuantMode gdp_main_mode = gdp_dual_mx4 ? WeightQuantMode::MXFP8 : rt.gdp_quant;
             if (!load_linear_stacked(
                     arc, w,
                     {mpfx + ".attention.wq.weight", mpfx + ".attention.wk.weight",
                      mpfx + ".attention.wv.weight", mpfx + ".attention.wo_gate.weight"},
                     {},
-                    18432, 3072, rt.gdp_quant, blk.gdp.wqkv_gate, staging_bf16, staging_qscale, stream)) {
+                    18432, 3072, gdp_main_mode, blk.gdp.wqkv_gate, staging_bf16, staging_qscale, stream)) {
+                cleanup_staging(); return false;
+            }
+            if (gdp_dual_mx4 && !load_linear_stacked(
+                    arc, w,
+                    {mpfx + ".attention.wq.weight", mpfx + ".attention.wk.weight",
+                     mpfx + ".attention.wv.weight", mpfx + ".attention.wo_gate.weight"},
+                    {},
+                    18432, 3072, WeightQuantMode::MXFP4, blk.gdp.wqkv_gate_mx4, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
             }
             if (!load_linear_stacked(
@@ -831,7 +843,14 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                     arc, w,
                     {mpfx + ".attention.wo.weight"},
                     {},
-                    3072, 1536, rt.gdp_quant, blk.gdp.wo, staging_bf16, staging_qscale, stream)) {
+                    3072, 1536, gdp_main_mode, blk.gdp.wo, staging_bf16, staging_qscale, stream)) {
+                cleanup_staging(); return false;
+            }
+            if (gdp_dual_mx4 && !load_linear_stacked(
+                    arc, w,
+                    {mpfx + ".attention.wo.weight"},
+                    {},
+                    3072, 1536, WeightQuantMode::MXFP4, blk.gdp.wo_mx4, staging_bf16, staging_qscale, stream)) {
                 cleanup_staging(); return false;
             }
             // Stack q_conv1d [3072,4], k_conv1d [9216,4], v_conv1d [4608,4] -> [16896, 4]

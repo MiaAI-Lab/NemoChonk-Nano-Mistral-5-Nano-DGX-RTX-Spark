@@ -32,7 +32,7 @@ General-purpose serving frameworks (`vLLM`, `SGLang`, `llama.cpp`) treat NemoCho
    - Repacks routed MoE W2 (`[E=512, N=768, K=4096]`) at load into `W2StripeK32` and exploits empirical clamped-`ReLU²` joint-zero sparsity (**78–86% dead at `C=1`, 74–77% at `C=32`, ~40.5% on `BM=96` prefill**).
    - Non-atomic W1 zero masks drive predicated 2-stage 16 B `cp.async.cg.L2::256B` loads in W2 with UE8M0 pre-scaling and `split_k = 4` across `T=2..32` — eliminating hot-expert straggler tails and dropping `C=1` step latency by **`-4.0 ms/step`**.
 2. **Register-Resident Rank-3 Householder GDP with Exact MTP Rollback**
-   - On-the-fly load-time quantization of the 32 BF16 GDP layers to **MXFP8** (`2.04 GB`) or **MXFP4** (`1.05 GB`).
+   - On-the-fly load-time quantization of the 32 BF16 GDP layers to **MXFP8** (`2.04 GB`) by default; `GDP_QUANT=mxfp4` keeps the MXFP8 weights for prefill and adds **MXFP4** decode copies (`1.05 GB`) used for decode batches up to `R=32` rows.
    - Single-pass kernel keeps `24` heads × `64×128` FP32 state in registers across all 3 Householder updates and 4-token MTP verification, with exact `conv_state` & `ssm_state` rollback.
 3. **Two-Stage PCA-256 MTP=3 Speculative Draft LM Head**
    - Keeps target verification **exact** (full 262,144-vocab MXFP8/BF16 FP32 logits via 64-tile multi-SM parallel verification), while the 3 MTP draft steps run through a tiny **`66.5 MiB` PCA-256 sidecar** (`nc_pca256.bin`, or `nc_pca64.bin` via `scripts/build_pca_head.py`), cutting draft LM-head DRAM traffic dramatically with zero loss in target distribution exactness.
@@ -198,7 +198,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 
 | Env Flag | Default | Purpose |
 |---|---|---|
-| `GDP_QUANT` / `TRUNK_QUANT` / `LM_HEAD_QUANT` | `mxfp8` | `bf16` \| `mxfp8` \| `mxfp4` (opt-in `int4_g32` trunk for max decode) |
+| `GDP_QUANT` / `TRUNK_QUANT` / `LM_HEAD_QUANT` | `mxfp8` | `bf16` \| `mxfp8` \| `mxfp4` (`GDP_QUANT=mxfp4`: MXFP4 decode + MXFP8 prefill; opt-in `int4_g32` trunk for max decode) |
 | `MAX_SEQ_LEN` / `MAX_SLOTS` | `524288` / `8` | Max context length & concurrent slots (override in `scripts/local.sh` or `.env`) |
 | `HOST` / `PORT` | `0.0.0.0` / `8888` | HTTP bind host & port (keyless by default) |
 | `API_KEY` | *(unset)* | Optional opt-in Bearer token for `/v1/*` endpoints (keyless when unset) |
