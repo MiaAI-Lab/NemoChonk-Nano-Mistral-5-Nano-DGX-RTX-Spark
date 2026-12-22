@@ -116,7 +116,7 @@ class LimitsHttpTest(unittest.TestCase):
         tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
         tokenizer.eos_id = EOS
         tokenizer._mc_tok = None
-        tokenizer.special_by_str = {"[THINK]": THINK, "[/THINK]": END}
+        tokenizer.special_by_str = {"[THINK]": THINK, "[/THINK]": END, "[TOOL_CALLS]": 36, "[ARGS]": 37, "[CALL_ID]": 38}
         tokenizer.encode_chat = Mock(return_value=(list(range(prompt_len)), []))
         names = {THINK: "[THINK]", END: "[/THINK]", EOS: "</s>", 100: "t", 500: "4", 501: "2"}
         tokenizer.decode_ids = lambda ids, **kw: "".join(names[i] for i in ids)

@@ -415,6 +415,62 @@ class TekkenTokenizer:
             raise ValueError("Function names must encode to distinct paths of 1 to 64 tokens.")
         return ForcedTool(paths, start, args)
 
+    def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
+        """`split_reasoning_and_tools` on token ids: only the control tokens mark reasoning and calls, so a reply
+        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning."""
+        think, end, calls, args, call_id = (
+            self.special_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
+        )
+        reasoning_ids: list[int] | None = None
+        content_ids: list[int] = []
+        segs: list[dict[str, Any]] = []
+        part = content_ids
+        for t in ids:
+            if t == think and reasoning_ids is None and not segs:
+                reasoning_ids = part = []
+            elif reasoning_ids is not None and part is reasoning_ids:
+                if t == end:
+                    part = content_ids
+                else:
+                    part.append(t)
+            elif t == calls:
+                segs.append({"name": [], "id": [], "args": [], "has_args": False})
+                part = segs[-1]["name"]
+            elif segs and t == call_id and part is segs[-1]["name"]:
+                part = segs[-1]["id"]
+            elif segs and t == args and not segs[-1]["has_args"]:
+                segs[-1]["has_args"] = True
+                part = segs[-1]["args"]
+            else:
+                part.append(t)
+
+        def text(x: list[int]) -> str:
+            return self.decode_ids(x, skip_special=False).strip()
+
+        reasoning = text(reasoning_ids) if reasoning_ids is not None else None
+        tool_calls: list[dict[str, Any]] = []
+        if segs and not any(seg["has_args"] for seg in segs):
+            # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
+            _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(segs[0]["name"]))
+            return reasoning, text(content_ids), tool_calls
+        decoder = json.JSONDecoder()
+        for ci, seg in enumerate(segs):
+            name, args_str = text(seg["name"]), text(seg["args"])
+            if not name or not seg["has_args"]:
+                continue
+            try:
+                args_out = json.dumps(decoder.raw_decode(args_str)[0])
+            except ValueError:
+                args_out = args_str or "{}"
+            tool_calls.append(
+                {
+                    "id": text(seg["id"]) or f"call_{ci}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_out},
+                }
+            )
+        return reasoning, text(content_ids), tool_calls
+
     def encode_text(self, text: str) -> list[int]:
         if self._mc_tok is not None:
             return list(self._mc_tok.instruct_tokenizer.tokenizer.encode(text, bos=False, eos=False))

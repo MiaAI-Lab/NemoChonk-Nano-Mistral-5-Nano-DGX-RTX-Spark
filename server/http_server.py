@@ -921,8 +921,7 @@ def make_handler(
                         return
                     reasoning, content = None, None
                 else:
-                    text = tokenizer.decode_ids(gen_ids, skip_special=False)
-                    reasoning, content, tool_calls = split_reasoning_and_tools(text)
+                    reasoning, content, tool_calls = tokenizer.split_reply(gen_ids)
                 msg: dict[str, Any] = {"role": "assistant", "content": content}
                 if reasoning is not None:
                     msg["reasoning"] = reasoning
