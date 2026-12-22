@@ -233,6 +233,12 @@ if [[ ! -S "${SOCK_PATH}" ]]; then
   exit 1
 fi
 
+if ! "${PY_BIN}" -c "import mistral_common" >/dev/null 2>&1; then
+  echo "[WARN] mistral_common not found in ${PY_BIN}; run ./scripts/setup_wsl.sh for the official Tekken v15 tokenizer." >&2
+elif ! "${PY_BIN}" -c "import cv2" >/dev/null 2>&1; then
+  echo "[WARN] opencv (cv2) not found in ${PY_BIN}; multimodal image requests will fail with 500. Install mistral-common[opencv] (or run ./scripts/setup_wsl.sh)." >&2
+fi
+
 echo "[start] Launching OpenAI multimodal HTTP server on http://${HOST}:${PORT}..."
 if [[ "${USE_SYSTEMD}" == "1" ]]; then
   HTTP_ENV_ARGS=()
