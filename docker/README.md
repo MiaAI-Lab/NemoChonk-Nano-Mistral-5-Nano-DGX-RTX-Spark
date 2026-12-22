@@ -40,10 +40,12 @@ Precedence as `scripts/config.sh`: exported env > `scripts/local.sh` > `.env` > 
 | `HF_TOKEN` `AUTO_DOWNLOAD` `API_KEY` | unset | `AUTO_DOWNLOAD=1` downloads on start if missing |
 | `NC_*` | unset | all engine knobs (e.g. `NC_KV_POOL_PAGES`) are forwarded |
 | `IMAGE` `CONTAINER_NAME` | `nemochonk-nano:$TARGET` `nemochonk-nano` | |
-| `IPC_MODE` `SHM_SIZE` | `host` `256m` | see below |
+| `IPC_MODE` `SHM_SIZE` | `private` `256m` | see below |
+| `SOCK_PATH` | `/tmp/nemochonk_engine.sock` (`/tmp/$CONTAINER_NAME.sock` with `IPC_MODE=host`) | engine socket; names the `/dev/shm` ring |
+| `CONTAINER_USER` | `$(id -u):$(id -g)` | `--user` for serve and download, so files on the bind mount are yours; `root` runs as root, empty omits `--user` |
 
 ## Shared memory
 
-The image ring (`include/nc_shm_ring.h`) is 4096 + 3 × 28,463,104 B ≈ 81.4 MiB in `/dev/shm`, above Docker's 64 MiB default. `start.sh` uses `--ipc=host` (host `/dev/shm`, no size flag). With `IPC_MODE=private` it passes `--shm-size $SHM_SIZE` instead; the two flags are never combined.
+The image ring (`include/nc_shm_ring.h`) is 4096 + 3 × 28,463,104 B ≈ 81.4 MiB in `/dev/shm`, above Docker's 64 MiB default. By default (`IPC_MODE=private`) the container gets its own `/dev/shm` sized by `--shm-size $SHM_SIZE`, so it cannot collide with a host instance or another container. `IPC_MODE=host` shares the host `/dev/shm` (no size flag); the ring name `/nc_imgring_<hash>` is derived from `SOCK_PATH`, so the stock socket path is then scoped to `/tmp/$CONTAINER_NAME.sock` (an explicitly set `SOCK_PATH` is kept). Use a distinct `CONTAINER_NAME` per container.
 
 On stop the entrypoint terminates engine and HTTP server and removes the socket and its own ring object only.

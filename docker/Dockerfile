@@ -29,7 +29,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PY_BIN=/opt/venv/bin/python \
     ROOT=/opt/nemochonk \
     DEFAULT_MODEL_DIR=/models/NemoChonk-Nano-95B-A7B-Preview \
-    HF_HOME=/models/.hf \
+    HOME=/home/nemochonk \
+    XDG_CACHE_HOME=/home/nemochonk/.cache \
+    HF_HOME=/home/nemochonk/.cache/huggingface \
+    PYTHONDONTWRITEBYTECODE=1 \
     RUN_DIR=/tmp/nemochonk-run \
     NC_NO_LOCAL=1
 # runtime image already ships libcublas/libcublasLt; libcuda comes from the host driver.
@@ -43,12 +46,15 @@ RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install numpy pillow huggingface_hub opencv-python-headless \
  && { /opt/venv/bin/pip install --pre "mistral-common[opencv]>=2.0.0rc1" \
       || /opt/venv/bin/pip install "mistral-common[opencv]"; } \
- && /opt/venv/bin/python -c "import numpy, PIL, cv2, mistral_common, huggingface_hub"
+ && /opt/venv/bin/python -c "import numpy, PIL, cv2, mistral_common, huggingface_hub" \
+ && chmod -R a+rX /opt/venv
 WORKDIR /opt/nemochonk
 COPY --from=build /src/build/nemochonk_engine /src/build/libnc_shm.so ./build/
 COPY server ./server
 COPY scripts/config.sh scripts/download_model.sh scripts/build_pca_head.py ./scripts/
 COPY docker/entrypoint.sh /usr/local/bin/nemochonk-entrypoint
 EXPOSE 8888
+# runs as any UID:GID (docker run --user): code world-readable, HOME writable
+RUN chmod -R a+rX /opt/nemochonk && mkdir -m 1777 /home/nemochonk
 ENTRYPOINT ["/usr/local/bin/nemochonk-entrypoint"]
 CMD ["serve"]

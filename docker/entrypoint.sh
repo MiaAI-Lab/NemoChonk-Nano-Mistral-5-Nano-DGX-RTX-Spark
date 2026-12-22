@@ -12,6 +12,10 @@ resolve_model_dir
 
 log() { echo "[entrypoint] $*"; }
 
+# An arbitrary --user UID may have no passwd entry or home: keep HOME/caches writable.
+[[ -n "${HOME:-}" && -w "${HOME}" ]] || export HOME=/tmp
+mkdir -p "${RUN_DIR}" 2>/dev/null || true
+
 cmd="${1:-serve}"
 case "${cmd}" in
   download)
