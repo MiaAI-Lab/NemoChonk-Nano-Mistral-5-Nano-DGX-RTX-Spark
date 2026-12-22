@@ -98,6 +98,32 @@ def preprocess_pixtral_fallback(
     return new_h, new_w, bytes(out)
 
 
+def pair_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give every tool call a result before the conversation moves on, as mistral_common requires.
+
+    A tool message without `tool_call_id` takes the next unanswered call's id. A call left unanswered when a user,
+    assistant or system message follows, as after a client cancels a call, gets a result saying so.
+    """
+    out: list[dict[str, Any]] = []
+    pending: list[str] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "tool":
+            if not m.get("tool_call_id") and pending:
+                m = {**m, "tool_call_id": pending[0]}
+            if m.get("tool_call_id") in pending:
+                pending.remove(m["tool_call_id"])
+        else:
+            out.extend({"role": "tool", "tool_call_id": cid, "content": "(no result: the call was not answered)"}
+                       for cid in pending)
+            pending = []
+            if role == "assistant":
+                pending = [str(tc.get("id") or f"call_{ci}") for ci, tc in enumerate(m.get("tool_calls") or [])
+                           if isinstance(tc, dict)]
+        out.append(m)
+    return out
+
+
 class TekkenTokenizer:
     def __init__(self, model_dir: str) -> None:
         self.model_dir = model_dir
@@ -194,7 +220,7 @@ class TekkenTokenizer:
             return chunks
 
         mc_msgs = []
-        for m in messages:
+        for m in pair_tool_results(messages):
             role = m.get("role", "user")
             content = m.get("content", "")
             if role == "system":
