@@ -17,6 +17,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - **A tool defined without `parameters` answered 500** (`Field required`). OpenAI makes `parameters` optional, so such tools now get an empty object schema.
 - **`reasoning_effort` was read only at the top level**: `chat_template_kwargs.reasoning_effort` and the Responses-style `reasoning.effort` were ignored and the reply ran at `high`. Both are now read, after the top-level field.
 - **A non-streamed reply that spelled `[TOOL_CALLS]` in its text returned a phantom tool call** and lost the rest of its answer: the parser searched the decoded text for control-token strings. Whole replies are now split on the control-token ids, as the stream already was, so a reply that quotes Mistral's call format keeps it as text, and a call token inside the reasoning stays reasoning.
+- **A `[TOOL_CALLS]` token inside the reasoning took over a streamed reply**: the rest of the reasoning and the whole answer streamed as that call's arguments with `finish_reason` `"tool_calls"`, where the non-streamed reply returned the answer. Inside `[THINK]` the token now streams as reasoning.
 
 ## v1.03 — 2026-12-23
 

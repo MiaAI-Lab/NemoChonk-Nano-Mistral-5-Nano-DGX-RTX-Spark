@@ -794,7 +794,7 @@ def make_handler(
                             if piece == "[/THINK]":
                                 in_think = False
                                 continue
-                            if piece == "[TOOL_CALLS]":
+                            if piece == "[TOOL_CALLS]" and not in_think:
                                 # Flush any preceding content text immediately so it never stalls behind tool args.
                                 if sse_buf:
                                     if not _write_sse(sse_buf):
