@@ -655,7 +655,13 @@ def make_handler(
                 return
 
             messages = body.get("messages", [])
-            effort = body.get("reasoning_effort", "high")
+            kwargs, reasoning = body.get("chat_template_kwargs"), body.get("reasoning")
+            effort = (
+                body.get("reasoning_effort")
+                or (kwargs.get("reasoning_effort") if isinstance(kwargs, dict) else None)
+                or (reasoning.get("effort") if isinstance(reasoning, dict) else None)
+                or "high"
+            )
             tools = body.get("tools")
             if forced and isinstance(body["tool_choice"], dict):
                 # Show only the eligible definition on a named request. The GPU
