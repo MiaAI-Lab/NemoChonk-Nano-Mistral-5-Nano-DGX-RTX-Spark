@@ -12,6 +12,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - **Abandoned non-streamed requests kept generating**: the server now checks the client every 5 s and ends the engine request once it has gone. This also removes the 600 s IPC timeout on queued non-streamed requests.
 - **Prompts that fill the context window** are answered 400 instead of reaching the engine.
 - **A system message after an assistant or tool turn answered 500** (`Unexpected role 'system' after role 'assistant'`): mistral_common allows system messages only before the conversation's first reply. Such a message now goes in as a user turn that starts `[System instruction]`. Clients that send system turns mid-conversation, as Claude Code and Codex do through OpenAI-compatible gateways, no longer fail.
+- **Tool results sent as content parts reached the model as JSON**: a list `content` on a `tool` message was `json.dumps`ed, so text parts arrived as `[{"type": "text", ...}]` and an image part as its base64 data URL in text. Text parts are now joined, and images go to the vision encoder as Tekken v15 allows in tool results. User messages also read `input_text` parts, and a `null` user content no longer renders as `None`.
 
 ## v1.03 — 2026-12-23
 

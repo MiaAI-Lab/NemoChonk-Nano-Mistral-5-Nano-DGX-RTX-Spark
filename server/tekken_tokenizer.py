@@ -179,6 +179,20 @@ class TekkenTokenizer:
         from mistral_common.protocol.instruct.request import ChatCompletionRequest  # type: ignore
         from mistral_common.protocol.instruct.tool_calls import FunctionCall, ToolCall  # type: ignore
 
+        def content_chunks(parts: list[Any]) -> list[Any]:
+            chunks = []
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype in ("text", "input_text"):
+                    chunks.append(TextChunk(text=part.get("text", "")))
+                elif ptype == "image_url":
+                    img_url = part.get("image_url", {})
+                    url_str = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
+                    chunks.append(ImageChunk(image=load_pil_image(url_str)))
+            return chunks
+
         mc_msgs = []
         for m in messages:
             role = m.get("role", "user")
@@ -225,30 +239,24 @@ class TekkenTokenizer:
                     continue
                 mc_msgs.append(AssistantMessage(content=content, tool_calls=mc_tcs))
             elif role == "tool":
+                if isinstance(content, list):
+                    chunks = content_chunks(content)
+                    has_image = any(isinstance(c, ImageChunk) for c in chunks)
+                    content = chunks if has_image else "".join(c.text for c in chunks)
+                elif content is None:
+                    content = ""
                 mc_msgs.append(
                     ToolMessage(
-                        content=content if isinstance(content, str) else json.dumps(content),
+                        content=content if isinstance(content, (str, list)) else json.dumps(content),
                         tool_call_id=m.get("tool_call_id", "call_0"),
                         name=m.get("name", "tool"),
                     )
                 )
             else:
                 if isinstance(content, list):
-                    chunks = []
-                    for part in content:
-                        if not isinstance(part, dict):
-                            continue
-                        ptype = part.get("type")
-                        if ptype == "text":
-                            chunks.append(TextChunk(text=part.get("text", "")))
-                        elif ptype == "image_url":
-                            img_url = part.get("image_url", {})
-                            url_str = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
-                            pil_img = load_pil_image(url_str)
-                            chunks.append(ImageChunk(image=pil_img))
-                    mc_msgs.append(UserMessage(content=chunks))
+                    mc_msgs.append(UserMessage(content=content_chunks(content)))
                 else:
-                    mc_msgs.append(UserMessage(content=str(content)))
+                    mc_msgs.append(UserMessage(content="" if content is None else str(content)))
 
         req_kwargs: dict[str, Any] = {"messages": mc_msgs}
         if tools:
