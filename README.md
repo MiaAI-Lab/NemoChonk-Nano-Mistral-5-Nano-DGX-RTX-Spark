@@ -8,7 +8,7 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="42" /></a>
 </p>
 
-<p align="center"><strong><a href="CHANGELOG.md">v1.01</a> · Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
+<p align="center"><strong><a href="CHANGELOG.md">v1.02</a> · Powered by <code>nemochonk-engine</code> — created by <a href="https://github.com/MiaAI-Lab">MiaAI-Lab</a>.</strong></p>
 
 A custom, bare-metal **C++17 / C11 / CUDA 13** inference engine built from scratch for **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** on **NVIDIA DGX Spark (`SM121` / GB10)** and **NVIDIA RTX PRO 6000 Blackwell (`SM120`)**.
 
@@ -112,13 +112,19 @@ make test
 ## Quick Start
 
 ```bash
+# 0. Install lightweight Python frontend deps into .venv (numpy, pillow, mistral-common[opencv], huggingface_hub)
+#    (Works on both DGX Spark Linux and Windows RTX Spark WSL2; or install system python3-numpy manually.)
+./scripts/setup_wsl.sh
+
 # 1. Download checkpoint (~59 GiB; includes low-RAM safety guard for DGX Spark)
 ./scripts/download_model.sh ~/models/hf/NemoChonk-Nano-95B-A7B-Preview
 
 # 2. (Optional, auto-run by start.sh) Build the PCA MTP draft head sidecar
-python3 scripts/build_pca_head.py \
+#    Requires numpy (included in .venv above, or: sudo apt install -y python3-numpy)
+.venv/bin/python scripts/build_pca_head.py \
   --model-dir ~/models/hf/NemoChonk-Nano-95B-A7B-Preview \
-  --out ~/models/hf/NemoChonk-Nano-95B-A7B-Preview/nc_pca256.bin
+  --out ~/models/hf/NemoChonk-Nano-95B-A7B-Preview/nc_pca256.bin \
+  --rank 256
 
 # 3. Launch engine daemon + OpenAI HTTP server (keyless 0.0.0.0:8888 by default)
 ./start.sh

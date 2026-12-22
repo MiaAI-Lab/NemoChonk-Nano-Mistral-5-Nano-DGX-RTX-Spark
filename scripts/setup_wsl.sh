@@ -119,15 +119,15 @@ fi
 # 5. Create Python .venv and install lightweight tokenizer / PCA / HF download deps
 VENV_OK=0
 if [[ -x "${PY_VENV}/bin/python" ]]; then
-  if "${PY_VENV}/bin/python" -c "import numpy, PIL, mistral_common, huggingface_hub" >/dev/null 2>&1; then
+  if "${PY_VENV}/bin/python" -c "import numpy, PIL, cv2, mistral_common, huggingface_hub" >/dev/null 2>&1; then
     VENV_OK=1
   fi
 fi
 
 if (( VENV_OK == 1 )); then
-  log "Python .venv: ok (numpy, pillow, mistral_common, huggingface_hub)"
+  log "Python .venv: ok (numpy, pillow, opencv, mistral_common, huggingface_hub)"
 elif [[ "${DRY_RUN}" == "1" ]]; then
-  log "[dry-run] Would create/update ${PY_VENV} with: numpy, pillow, huggingface_hub, mistral_common"
+  log "[dry-run] Would create/update ${PY_VENV} with: numpy, pillow, huggingface_hub, mistral-common[opencv]"
 else
   if [[ ! -x "${PY_VENV}/bin/python" ]]; then
     log "Creating Python virtual environment at ${PY_VENV}..."
@@ -135,15 +135,15 @@ else
   fi
   if command -v uv >/dev/null 2>&1; then
     log "Installing Python dependencies with uv..."
-    uv pip install --python "${PY_VENV}/bin/python" --upgrade numpy pillow huggingface_hub
-    uv pip install --python "${PY_VENV}/bin/python" --upgrade --pre "mistral-common>=2.0.0rc1" || \
-      uv pip install --python "${PY_VENV}/bin/python" --upgrade mistral-common
+    uv pip install --python "${PY_VENV}/bin/python" --upgrade numpy pillow huggingface_hub opencv-python-headless
+    uv pip install --python "${PY_VENV}/bin/python" --upgrade --pre "mistral-common[opencv]>=2.0.0rc1" || \
+      uv pip install --python "${PY_VENV}/bin/python" --upgrade "mistral-common[opencv]"
   else
     log "Installing Python dependencies with pip..."
     "${PY_VENV}/bin/python" -m pip install --upgrade pip
-    "${PY_VENV}/bin/python" -m pip install --upgrade numpy pillow huggingface_hub
-    "${PY_VENV}/bin/python" -m pip install --upgrade --pre "mistral-common>=2.0.0rc1" || \
-      "${PY_VENV}/bin/python" -m pip install --upgrade mistral-common
+    "${PY_VENV}/bin/python" -m pip install --upgrade numpy pillow huggingface_hub opencv-python-headless
+    "${PY_VENV}/bin/python" -m pip install --upgrade --pre "mistral-common[opencv]>=2.0.0rc1" || \
+      "${PY_VENV}/bin/python" -m pip install --upgrade "mistral-common[opencv]"
   fi
   # Add .venv/bin so scripts/download_model.sh picks up `hf` CLI automatically
   export PATH="${PY_VENV}/bin:${PATH}"
