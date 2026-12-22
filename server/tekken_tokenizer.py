@@ -145,6 +145,12 @@ class TekkenTokenizer:
             if raw not in self.bytes_to_id:
                 self.bytes_to_id[raw] = rank
 
+    def special_id(self, token_str: str) -> int:
+        """The id of a control token such as `[THINK]`."""
+        if self._mc_tok is not None:
+            return self._mc_tok.instruct_tokenizer.tokenizer.get_special_token(token_str)
+        return self.special_by_str[token_str]
+
     def encode_chat(
         self,
         messages: list[dict[str, Any]],

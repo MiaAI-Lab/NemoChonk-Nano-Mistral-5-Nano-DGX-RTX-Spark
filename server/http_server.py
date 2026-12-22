@@ -411,6 +411,76 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _generate(
+    client: EngineClient,
+    req: dict[str, Any],
+    think_ids: tuple[int, int],
+    budget: int = 0,
+    gone: Any = None,
+) -> Iterator[dict[str, Any]]:
+    """The engine's events for a chat request, with a thinking budget and an end for abandoned requests.
+
+    With budget > 0, once the reply has thought for that many tokens the engine request ends (closing its socket
+    aborts it, src/main.cpp) and a second one continues from the prompt, the reasoning so far and `[/THINK]`, so the
+    model answers next. `gone`, when given, is asked on every keepalive and at most once a second while tokens flow (a
+    busy engine sends no keepalives), and ends the request with a `gone` event once the client has left. Keepalives
+    are passed on. The done event counts the whole reply: the original prompt, every generated token, and its
+    reasoning_tokens.
+    """
+    think_open, think_close = think_ids
+    prompt = list(req["prompt_ids"])
+    generated: list[int] = []
+    in_think, reasoning, cut = False, 0, False
+    asked = time.monotonic()
+    cur = req
+    while True:
+        events = client.stream_tokens(cur, keepalive_s=5.0)
+        resume = False
+        try:
+            for ev in events:
+                if gone is not None and (ev.get("keepalive") or time.monotonic() - asked >= 1.0):
+                    asked = time.monotonic()
+                    if gone():
+                        yield {"gone": True}
+                        return
+                if ev.get("keepalive"):
+                    yield ev
+                    continue
+                if ev.get("done"):
+                    ev["reasoning_tokens"] = reasoning
+                    if cut:
+                        ev["prompt_tokens"] = len(prompt)
+                        ev["generated_tokens"] = len(generated)
+                        ev["cached_tokens"] = min(int(ev.get("cached_tokens", 0)), len(prompt))
+                    yield ev
+                    return
+                if "token" not in ev:
+                    yield ev
+                    continue
+                tok = int(ev["token"])
+                generated.append(tok)
+                if tok == think_open:
+                    in_think = True
+                elif tok == think_close:
+                    in_think = False
+                elif in_think:
+                    reasoning += 1
+                yield ev
+                if in_think and 0 < budget <= reasoning and not cut:
+                    left = int(req["max_tokens"]) - len(generated) - 1
+                    if left <= 0:
+                        continue  # the reply ends at max_tokens anyway
+                    cut, in_think, resume = True, False, True
+                    break
+        finally:
+            events.close()
+        if not resume:
+            return
+        generated.append(think_close)
+        yield {"token": think_close, "_flush": True}
+        cur = dict(req, prompt_ids=prompt + generated, max_tokens=int(req["max_tokens"]) - len(generated))
+
+
 def make_handler(
     client: EngineClient,
     tokenizer: TekkenTokenizer,
@@ -425,6 +495,14 @@ def make_handler(
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+        def _client_gone(self) -> bool:
+            """Whether the client closed its connection: readable with nothing to read."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
 
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             body = json.dumps(obj).encode("utf-8")
@@ -603,9 +681,22 @@ def make_handler(
                             tmp_img_paths.append(fpath)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
+                max_seq = int(client.health()["max_seq_len"])
+                if len(prompt_ids) >= max_seq:
+                    self._send_json(400, {"error": {"message": f"the prompt is {len(prompt_ids)} tokens and the "
+                                                    f"context window {max_seq}", "type": "invalid_request_error"}})
+                    return
                 max_toks = body.get("max_tokens")
                 if max_toks is None:
-                    max_toks = body.get("max_completion_tokens", 2048)
+                    max_toks = body.get("max_completion_tokens")
+                if max_toks is None:
+                    # no cap asked: the rest of the window, or NC_DEFAULT_MAX_TOKENS when set. A fixed 2,048 cut
+                    # effort-high replies off inside their reasoning
+                    max_toks = max_seq - len(prompt_ids)
+                    if os.environ.get("NC_DEFAULT_MAX_TOKENS"):
+                        max_toks = min(max_toks, int(os.environ["NC_DEFAULT_MAX_TOKENS"]))
+                budget = int(body.get("thinking_budget") or os.environ.get("NC_THINKING_BUDGET") or 0)
+                think_ids = (tokenizer.special_id("[THINK]"), tokenizer.special_id("[/THINK]"))
                 req: dict[str, Any] = {
                     "prompt_ids": prompt_ids,
                     "temperature": float(body.get("temperature", 1.0)),
@@ -663,7 +754,8 @@ def make_handler(
                         sse_buf.extend(f"data: {json.dumps(tc_chunk)}\n\n".encode("utf-8"))
 
                     stream_closed = False
-                    for ev in client.stream_tokens(req, keepalive_s=5.0):
+                    saw_eos = False
+                    for ev in _generate(client, req, think_ids, budget):
                         if ev.get("keepalive"):
                             if sse_buf:
                                 if not _write_sse(sse_buf):
@@ -677,6 +769,7 @@ def make_handler(
                         if "token" in ev:
                             tok = int(ev["token"])
                             if tok == tokenizer.eos_id:
+                                saw_eos = True
                                 continue
                             if utf8_pending:
                                 utf8_pending.append(tok)
@@ -748,7 +841,7 @@ def make_handler(
                                             "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                                         }
                                         sse_buf += f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8")
-                            finish_reason = "stop"
+                            finish_reason = "stop" if saw_eos else "length"
                             if tc_streamer.active:
                                 final_tc_deltas, leftover_content = tc_streamer.finish()
                                 _emit_tc_deltas(final_tc_deltas)
@@ -785,6 +878,7 @@ def make_handler(
                                     "completion_tokens": g_toks,
                                     "total_tokens": p_toks + g_toks,
                                     "prompt_tokens_details": {"cached_tokens": c_toks},
+                                    "completion_tokens_details": {"reasoning_tokens": ev.get("reasoning_tokens", 0)},
                                 },
                             }
                             if not _write_sse(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")):
@@ -795,13 +889,18 @@ def make_handler(
 
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
-                for ev in client.stream_tokens(req):
+                saw_eos = False
+                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone):
                     if "token" in ev:
                         tok = int(ev["token"])
+                        if tok == tokenizer.eos_id:
+                            saw_eos = True
                         if forced or tok != tokenizer.eos_id:
                             gen_ids.append(tok)
                     elif ev.get("done"):
                         stats = ev
+                    elif ev.get("gone"):
+                        return  # the client left; closing the engine's socket ended its request
 
                 if forced:
                     try:
@@ -832,6 +931,7 @@ def make_handler(
                     "completion_tokens": g_toks,
                     "total_tokens": p_toks + g_toks,
                     "prompt_tokens_details": {"cached_tokens": c_toks},
+                    "completion_tokens_details": {"reasoning_tokens": stats.get("reasoning_tokens", 0)},
                 }
                 if forced and body.get("stream", False):
                     base = {"id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name}
@@ -855,7 +955,7 @@ def make_handler(
                             {
                                 "index": 0,
                                 "message": msg,
-                                "finish_reason": "tool_calls" if tool_calls else "stop",
+                                "finish_reason": "tool_calls" if tool_calls else ("stop" if saw_eos else "length"),
                             }
                         ],
                         "usage": usage,

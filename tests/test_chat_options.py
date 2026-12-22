@@ -18,12 +18,13 @@ TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"typ
 NAMED = {"type": "function", "function": {"name": "lookup"}}
 SECOND = {"type": "function", "function": {"name": "calculator", "parameters": {"type": "object"}}}
 START, ARGS, CALL_ID, EOS = 701, 702, 703, 704
-MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID}
+MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID, "[THINK]": 705, "[/THINK]": 706}
 
 
 class ChatOptionsTest(unittest.TestCase):
     def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, **options):
         self.engine = Mock()
+        self.engine.health.return_value = {"max_seq_len": 4096}
         # Use the real forced-tool logic without loading the model vocabulary.
         self.tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
         self.tokenizer.eos_id = EOS
@@ -40,7 +41,8 @@ class ChatOptionsTest(unittest.TestCase):
         events = [{"token": i if isinstance(piece, str) else piece} for i, piece in enumerate(pieces)]
         if done:
             events.append({"done": True, "tool_header": confirmed, "generated_tokens": len(pieces), "cached_tokens": 7})
-        self.engine.stream_tokens.return_value = events
+        # EngineClient.stream_tokens is a generator; the server closes it to end an engine request.
+        self.engine.stream_tokens.side_effect = lambda *args, **kwargs: (ev for ev in events)
         messages = [{"role": "user", "content": "Hello"}]
         body = json.dumps({"model": "test", "messages": messages, **options}).encode()
         request = (
