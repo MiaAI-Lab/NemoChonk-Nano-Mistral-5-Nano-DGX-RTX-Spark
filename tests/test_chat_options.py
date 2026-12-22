@@ -204,7 +204,7 @@ class ChatOptionsTest(unittest.TestCase):
                 self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "ok")
 
     def test_auto_still_streams_tool_calls(self):
-        pieces = ("[TOOL_CALLS]", "lookup", "[ARGS]", '{"id":', "42}")
+        pieces = ("[TOOL_CALLS]", "lookup", "[ARGS]", '{"id":', "42}", EOS)
         status, content_type, payload = self.post(pieces, stream=True, tools=TOOLS, tool_choice="auto")
         self.assertEqual(status, 200)
         self.assertEqual(content_type, "text/event-stream")

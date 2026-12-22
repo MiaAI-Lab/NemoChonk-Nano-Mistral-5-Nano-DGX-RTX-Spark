@@ -852,7 +852,8 @@ def make_handler(
                                 final_tc_deltas, leftover_content = tc_streamer.finish()
                                 _emit_tc_deltas(final_tc_deltas)
                                 if tc_streamer.emitted_any:
-                                    finish_reason = "tool_calls"
+                                    # a call cut off by max_tokens or the window has partial arguments: say length
+                                    finish_reason = "tool_calls" if saw_eos else "length"
                                 elif leftover_content:
                                     fb_chunk = {
                                         "id": req_id,
@@ -960,7 +961,7 @@ def make_handler(
                             {
                                 "index": 0,
                                 "message": msg,
-                                "finish_reason": "tool_calls" if tool_calls else ("stop" if saw_eos else "length"),
+                                "finish_reason": ("tool_calls" if tool_calls else "stop") if saw_eos else "length",
                             }
                         ],
                         "usage": usage,
