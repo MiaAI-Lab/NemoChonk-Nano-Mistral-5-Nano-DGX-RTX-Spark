@@ -14,6 +14,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - **A system message after an assistant or tool turn answered 500** (`Unexpected role 'system' after role 'assistant'`): mistral_common allows system messages only before the conversation's first reply. Such a message now goes in as a user turn that starts `[System instruction]`. Clients that send system turns mid-conversation, as Claude Code and Codex do through OpenAI-compatible gateways, no longer fail.
 - **Tool results sent as content parts reached the model as JSON**: a list `content` on a `tool` message was `json.dumps`ed, so text parts arrived as `[{"type": "text", ...}]` and an image part as its base64 data URL in text. Text parts are now joined, and images go to the vision encoder as Tekken v15 allows in tool results. User messages also read `input_text` parts, and a `null` user content no longer renders as `None`.
 - **A tool call without a result answered 500** once the conversation moved on (`Not the same number of function calls and responses`), as after a client cancels a call. Such a call now gets the result `(no result: the call was not answered)`, and a `tool` message without `tool_call_id` takes the id of the next unanswered call.
+- **A tool defined without `parameters` answered 500** (`Field required`). OpenAI makes `parameters` optional, so such tools now get an empty object schema.
 
 ## v1.03 — 2026-12-23
 

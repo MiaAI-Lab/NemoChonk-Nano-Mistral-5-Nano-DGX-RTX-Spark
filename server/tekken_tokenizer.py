@@ -286,7 +286,13 @@ class TekkenTokenizer:
 
         req_kwargs: dict[str, Any] = {"messages": mc_msgs}
         if tools:
-            req_kwargs["tools"] = tools
+            # OpenAI makes `parameters` optional, mistral_common requires it
+            no_args = {"type": "object", "properties": {}}
+            req_kwargs["tools"] = [
+                {**t, "function": {**t["function"], "parameters": t["function"].get("parameters") or no_args}}
+                if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+                for t in tools
+            ]
 
         # Map OpenAI reasoning_effort values ("none", "medium", "xhigh", etc.) to Tekken v15's ['low', 'high', 'max']
         eff_map = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
