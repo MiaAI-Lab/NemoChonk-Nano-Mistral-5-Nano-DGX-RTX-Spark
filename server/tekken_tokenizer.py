@@ -188,6 +188,11 @@ class TekkenTokenizer:
                     content = "\n".join(
                         p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
                     )
+                if any(isinstance(x, (AssistantMessage, ToolMessage)) for x in mc_msgs):
+                    # mistral_common rejects a system message after an assistant or tool turn, and Tekken has no
+                    # in-conversation system block, so it goes in as a marked user turn
+                    mc_msgs.append(UserMessage(content=f"[System instruction]\n{content}"))
+                    continue
                 mc_msgs.append(SystemMessage(content=content))
             elif role == "assistant":
                 if isinstance(content, list):
