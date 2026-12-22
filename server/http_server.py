@@ -716,7 +716,8 @@ def make_handler(
                     "top_p": float(body.get("top_p", 1.0)),
                     "min_p": float(body.get("min_p", 0.005)),
                     "max_tokens": int(max_toks),
-                    "seed": int(body.get("seed", int(time.time() * 1000) & 0xFFFFFFFF)),
+                    # the engine casts the seed from a double to uint64, where a negative value is undefined
+                    "seed": int(body.get("seed", int(time.time() * 1000))) & 0xFFFFFFFF,
                     "stop_ids": [tokenizer.eos_id],
                 }
                 if forced:
@@ -938,7 +939,7 @@ def make_handler(
                     reasoning, content = None, None
                 else:
                     reasoning, content, tool_calls = tokenizer.split_reply(gen_ids)
-                msg: dict[str, Any] = {"role": "assistant", "content": content}
+                msg: dict[str, Any] = {"role": "assistant", "content": content or (None if tool_calls else "")}
                 if reasoning is not None:
                     msg["reasoning"] = reasoning
                 if tool_calls:
@@ -1027,7 +1028,7 @@ def make_handler(
                     "top_p": float(body.get("top_p", 1.0)),
                     "min_p": float(body.get("min_p", 0.005)),
                     "max_tokens": int(body.get("max_tokens", 256)),
-                    "seed": int(body.get("seed", 42)),
+                    "seed": int(body.get("seed", 42)) & 0xFFFFFFFF,
                     "stop_ids": [tokenizer.eos_id],
                 }
                 gen_ids: list[int] = []

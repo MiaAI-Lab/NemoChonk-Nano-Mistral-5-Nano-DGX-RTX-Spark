@@ -186,6 +186,8 @@ class TekkenTokenizer:
         """Return `(token_ids, preprocessed_images)` where each image is `(H, W, chw_f32_bytes)`."""
         if self._mc_tok is not None:
             return self._encode_chat_mistral_common(messages, reasoning_effort, tools)
+        if tools or any(m.get("role") == "tool" or m.get("tool_calls") for m in messages):
+            raise ValueError("tool calls need mistral_common, the fallback template has none (run ./scripts/setup_wsl.sh)")
         return self._encode_chat_fallback(messages)
 
     def _encode_chat_mistral_common(
