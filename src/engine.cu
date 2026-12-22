@@ -1760,7 +1760,8 @@ void NemoChonkEngine::emit_trunk_dev_kernels(
                 d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx, main_stream_);
             launch_sparse_mqa_fp8_attn_lanes_dev(
                 scratch_.smqa_qkv, d_smqa_batch, num_lanes, max_rows, blk.spec.smqa_idx,
-                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, total_rows);
+                scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, total_rows,
+                /*short_ctx_splitk=*/true);
             launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                           scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
         }
@@ -1875,7 +1876,8 @@ void NemoChonkEngine::emit_mtp_dev_kernels(
         scratch_.smqa_qkv, 4608, 4096, d_smqa_batch, B_d, 1, 8, main_stream_);
     launch_sparse_mqa_fp8_attn_lanes_dev(
         scratch_.smqa_qkv, d_smqa_batch, B_d, 1, 8,
-        scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, B_d);
+        scratch_.idx_topk, scratch_.smqa_attn_out, cfg.dsa_topk, main_stream_, long_ctx, B_d,
+        /*short_ctx_splitk=*/true);
     launch_linear(lt_handle_, scratch_.smqa_attn_out, smqa.wo, scratch_.mixer_out,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, B_d, false, main_stream_);
 

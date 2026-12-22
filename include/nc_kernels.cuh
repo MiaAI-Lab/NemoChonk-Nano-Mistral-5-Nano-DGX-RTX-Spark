@@ -652,7 +652,8 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     int topk,
     cudaStream_t stream,
     bool long_ctx = false,
-    int total_rows = 0);
+    int total_rows = 0,
+    bool short_ctx_splitk = false);
 
 // ============================================================================
 // 5. Latent Shortcut MoE (512 Experts, Top-10, MXFP4) (src/kernels/moe_kernels.cu)

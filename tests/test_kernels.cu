@@ -4118,6 +4118,49 @@ void test_round6_long_decode(cudaStream_t stream, bool run_bench = true) {
         check_pass("R6 Bet2 Graphed Cooperative FP8 DSA + 11-Bit Striped Top-2048 Parity (C=2, L=16K)", bad_topk_rows == 0, bad_topk_rows, "bad_rows");
         check_pass("R6 Bet2 Graphed Split-K TC Sparse MQA vs Scalar Parity (C=2, L=16K)", max_attn_diff < 2e-3 && rmse < 3e-4, rmse, "rmse");
 
+        // Short-context (<=2K) TC split-K decode attention parity vs scalar reference
+        {
+            double max_diff_sc = 0.0, sum_sq_sc = 0.0;
+            int64_t nel_sc = 0;
+            const int short_pos[2][2] = {{1500, 900}, {1800, 1000}};
+            for (int step = 0; step < 2; ++step) {
+                SmqaLaneBatch sb{};
+                sb.num_lanes = NL; sb.max_rows = 4; sb.score_stride = SCORE_STRIDE; sb.kv_layer_stride_rows = MAX_SEQ;
+                sb.row0[0] = 0; sb.rows[0] = 4; sb.start_pos[0] = short_pos[step][0];
+                sb.row0[1] = 4; sb.rows[1] = 2; sb.start_pos[1] = short_pos[step][1];
+                sb.kv_cache[0]  = kv_buf[0];  sb.kv_cache[1]  = kv_buf[1];
+                sb.idx_cache[0] = idx_buf[0]; sb.idx_cache[1] = idx_buf[1];
+
+                launch_dsa_indexer_score_topk_lanes(d_iq8, d_iwt, sb, d_scores_ref, static_cast<int64_t>(R_TOT) * SCORE_STRIDE, d_topk_ref, TOPK, stream);
+                launch_sparse_mqa_fp8_attn_lanes(d_qkv, sb, d_topk_ref, d_out_ref, TOPK, stream);
+
+                *h_sb = sb;
+                NC_CUDA_CHECK(cudaMemcpyAsync(d_sb, h_sb, sizeof(SmqaLaneBatch), cudaMemcpyHostToDevice, stream));
+                launch_sparse_mqa_fp8_attn_lanes_dev(d_qkv, d_sb, NL, 4, 0, d_topk_ref, d_out_r6, TOPK,
+                                                     stream, /*long_ctx=*/false, R_TOT, /*short_ctx_splitk=*/true);
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                std::vector<__nv_bfloat16> o_ref(R_TOT * 4096), o_sc(R_TOT * 4096);
+                NC_CUDA_CHECK(cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * 2, cudaMemcpyDeviceToHost));
+                NC_CUDA_CHECK(cudaMemcpy(o_sc.data(),  d_out_r6,  o_sc.size() * 2,  cudaMemcpyDeviceToHost));
+                for (int l = 0; l < NL; ++l) {
+                    for (int t = 0; t < sb.rows[l]; ++t) {
+                        int gr = sb.row0[l] + t;
+                        for (int c = 0; c < 4096; ++c) {
+                            double df = std::abs(double(__bfloat162float(o_ref[gr * 4096 + c])) -
+                                                 double(__bfloat162float(o_sc[gr * 4096 + c])));
+                            max_diff_sc = std::max(max_diff_sc, df);
+                            sum_sq_sc += df * df;
+                            nel_sc++;
+                        }
+                    }
+                }
+            }
+            double rmse_sc = std::sqrt(sum_sq_sc / std::max<int64_t>(1, nel_sc));
+            check_pass("Short-Context Split-K TC Sparse MQA vs Scalar Parity (C=2, L<=1.8K)",
+                       max_diff_sc < 2e-3 && rmse_sc < 3e-4, rmse_sc, "rmse");
+        }
+
         cudaGraphExecDestroy(exec);
         for (int l = 0; l < 2; ++l) { cudaFree(kv_buf[l]); cudaFree(idx_buf[l]); }
         cudaFree(d_qkv); cudaFree(d_out_ref); cudaFree(d_out_r6); cudaFree(d_iq8); cudaFree(d_iwt);

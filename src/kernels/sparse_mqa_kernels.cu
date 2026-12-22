@@ -4783,7 +4783,8 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     int topk,
     cudaStream_t stream,
     bool long_ctx,
-    int total_rows)
+    int total_rows,
+    bool short_ctx_splitk)
 {
     if (num_lanes <= 0 || max_rows <= 0) return;
 
@@ -4794,7 +4795,8 @@ void launch_sparse_mqa_fp8_attn_lanes_dev(
     }
 
     int eff_rows = (total_rows > 0) ? total_rows : (num_lanes * max_rows);
-    bool can_splitk = long_ctx && (s_decode_attn_splitk != 0) && (eff_rows <= DEC_MAX_ROWS);
+    bool can_splitk = (s_decode_attn_splitk != 0) && (eff_rows <= DEC_MAX_ROWS) &&
+                      (long_ctx || short_ctx_splitk);
     if (can_splitk && !g_dsa_dec.ready) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
