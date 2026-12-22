@@ -19,6 +19,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - **A non-streamed reply that spelled `[TOOL_CALLS]` in its text returned a phantom tool call** and lost the rest of its answer: the parser searched the decoded text for control-token strings. Whole replies are now split on the control-token ids, as the stream already was, so a reply that quotes Mistral's call format keeps it as text, and a call token inside the reasoning stays reasoning.
 - **A `[TOOL_CALLS]` token inside the reasoning took over a streamed reply**: the rest of the reasoning and the whole answer streamed as that call's arguments with `finish_reason` `"tool_calls"`, where the non-streamed reply returned the answer. Inside `[THINK]` the token now streams as reasoning.
 - **A tool call cut off by `max_tokens` reported `finish_reason` `"tool_calls"`** with partial arguments, streamed and whole, so agents ran a call with broken arguments. A reply that ends without the end-of-sequence token now reports `"length"`, with or without calls.
+- **A stream that failed after its first event ended without `[DONE]`**: an engine error wrote a second `HTTP/1.1 500` response into the event stream, and an engine socket that closed early ended the stream with no finish. Both now end with an OpenAI-style `error` event and `data: [DONE]`. A non-streamed request whose engine socket closes early gets a 500 where it was answered with the tokens it had, as if complete.
 
 ## v1.03 — 2026-12-23
 

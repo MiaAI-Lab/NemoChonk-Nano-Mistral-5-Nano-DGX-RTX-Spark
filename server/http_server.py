@@ -481,6 +481,12 @@ def _generate(
         cur = dict(req, prompt_ids=prompt + generated, max_tokens=int(req["max_tokens"]) - len(generated))
 
 
+def _sse_error(message: str) -> bytes:
+    """An OpenAI-style error event and the stream's end, for a stream that cannot finish."""
+    err = {"error": {"message": message, "type": "server_error"}}
+    return f"data: {json.dumps(err)}\n\ndata: [DONE]\n\n".encode("utf-8")
+
+
 def make_handler(
     client: EngineClient,
     tokenizer: TekkenTokenizer,
@@ -670,6 +676,7 @@ def make_handler(
                 tools = [tool for tool in tools if tool["function"]["name"] == selected]
 
             tmp_img_paths: list[str] = []
+            sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
             try:
@@ -733,6 +740,7 @@ def make_handler(
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    sse_open = True
 
                     in_think = False
                     tc_streamer = _ToolCallStreamer()
@@ -760,6 +768,7 @@ def make_handler(
                         sse_buf.extend(f"data: {json.dumps(tc_chunk)}\n\n".encode("utf-8"))
 
                     stream_closed = False
+                    finished = False
                     saw_eos = False
                     for ev in _generate(client, req, think_ids, budget):
                         if ev.get("keepalive"):
@@ -831,6 +840,7 @@ def make_handler(
                                     break
                                 sse_buf.clear()
                         elif ev.get("done"):
+                            finished = True
                             if utf8_pending:
                                 leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
                                 utf8_pending.clear()
@@ -890,8 +900,9 @@ def make_handler(
                             }
                             if not _write_sse(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")):
                                 stream_closed = True
-                    if stream_closed:
-                        return
+                    if not stream_closed and not finished:
+                        sse_buf += _sse_error("the engine closed the request before it finished")
+                        _write_sse(sse_buf)
                     return
 
                 gen_ids: list[int] = []
@@ -908,6 +919,10 @@ def make_handler(
                         stats = ev
                     elif ev.get("gone"):
                         return  # the client left; closing the engine's socket ended its request
+                if not stats and not forced:  # a forced call without the engine's confirmation is answered 502 below
+                    self._send_json(500, {"error": {"message": "the engine closed the request before it finished",
+                                                    "type": "server_error"}})
+                    return
 
                 if forced:
                     try:
@@ -982,7 +997,14 @@ def make_handler(
             except Exception as exc:
                 import traceback
                 traceback.print_exc()
-                self._send_json(500, {"error": str(exc)})
+                if not sse_open:
+                    self._send_json(500, {"error": str(exc)})
+                else:  # the 200 and its headers are out: end the event stream instead of starting a second response
+                    try:
+                        self.wfile.write(_sse_error(str(exc)))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
