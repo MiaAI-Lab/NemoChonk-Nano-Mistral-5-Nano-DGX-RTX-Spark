@@ -17,8 +17,17 @@ TARGET="${TARGET:-${_def_target}}"            # both | spark | pro6000
 CUDA_VERSION="${CUDA_VERSION:-13.3.1}"
 IMAGE="${IMAGE:-nemochonk-nano:${TARGET}}"
 CONTAINER_NAME="${CONTAINER_NAME:-nemochonk-nano}"
-IPC_MODE="${IPC_MODE:-host}"                   # host | private | shareable
+IPC_MODE="${IPC_MODE:-private}"                # private (isolated /dev/shm) | host | shareable
 SHM_SIZE="${SHM_SIZE:-256m}"                   # only used when IPC_MODE != host
+# Run as the invoking user so downloads and nc_pca256.bin on the bind mount are not
+# root-owned. CONTAINER_USER=root (or 0:0) runs as root; CONTAINER_USER= (empty) omits --user.
+CONTAINER_USER="${CONTAINER_USER-$(id -u):$(id -g)}"
+# The ring /dev/shm/nc_imgring_<hash> is derived from SOCK_PATH. With --ipc=host the host
+# /dev/shm is shared, so scope the stock socket path to this container to avoid colliding
+# with a host instance or another container.
+if [[ "${IPC_MODE}" == "host" && "${SOCK_PATH}" == "/tmp/nemochonk_engine.sock" ]]; then
+  SOCK_PATH="/tmp/${CONTAINER_NAME}.sock"
+fi
 
 log() { echo "[docker] $*"; }
 run() {
@@ -61,7 +70,7 @@ PASS_VARS=(
   ENGINE_TIMEOUT ALLOW_LOW_RAM ALLOW_LOW_DISK
   API_KEY NC_API_KEY NC_ALLOW_LOCAL_IMAGES NC_ALLOW_REMOTE_IMAGES NC_MAX_BODY_BYTES NC_MAX_IMAGE_BYTES NC_IPC_TIMEOUT
 )
-ENV_ARGS=(-e "MODEL_DIR=${MODEL_DIR}")
+ENV_ARGS=(-e "MODEL_DIR=${MODEL_DIR}" -e "SOCK_PATH=${SOCK_PATH}")
 for v in "${PASS_VARS[@]}"; do
   [[ -n "${!v:-}" ]] && ENV_ARGS+=(-e "${v}=${!v}")
 done
@@ -74,6 +83,8 @@ done < <(compgen -v NC_ || true)
 IPC_ARGS=(--ipc "${IPC_MODE}")
 # --ipc=host shares the host /dev/shm, so --shm-size does not apply; only pass it otherwise.
 [[ "${IPC_MODE}" != "host" ]] && IPC_ARGS+=(--shm-size "${SHM_SIZE}")
+USER_ARGS=()
+[[ -n "${CONTAINER_USER}" ]] && USER_ARGS=(--user "${CONTAINER_USER}")
 
 do_start() {
   if container_running; then
@@ -84,7 +95,7 @@ do_start() {
   [[ "${MODEL_DIR_SOURCE}" == "hf-cache" ]] || run mkdir -p "${MODEL_DIR}"
   run docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   log "starting ${CONTAINER_NAME} (model ${MODEL_DIR}, ${MODEL_DIR_SOURCE})"
-  run docker run -d --name "${CONTAINER_NAME}" --init --gpus all \
+  run docker run -d --name "${CONTAINER_NAME}" --init --gpus all "${USER_ARGS[@]}" \
     "${IPC_ARGS[@]}" --network host --ulimit memlock=-1 \
     "${MOUNTS[@]}" "${ENV_ARGS[@]}" "${IMAGE}" serve
   [[ "${DRY_RUN}" == "1" ]] && return 0
@@ -128,7 +139,7 @@ do_download() {
   run mkdir -p "${MODEL_DIR}"
   local tty=()
   [[ -t 0 && -t 1 ]] && tty=(-it)
-  run docker run --rm "${tty[@]}" --name "${CONTAINER_NAME}-download" \
+  run docker run --rm "${tty[@]}" --name "${CONTAINER_NAME}-download" "${USER_ARGS[@]}" \
     -v "${MODEL_DIR}:${MODEL_DIR}" "${ENV_ARGS[@]}" "${IMAGE}" download
 }
 
