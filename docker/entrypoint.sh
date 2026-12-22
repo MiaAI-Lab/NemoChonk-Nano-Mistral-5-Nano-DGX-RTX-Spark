@@ -112,6 +112,12 @@ if [[ ! -S "${SOCK_PATH}" ]]; then
   cleanup 1
 fi
 
+if ! "${PY_BIN}" -c "import mistral_common" >/dev/null 2>&1; then
+  log "WARN: mistral_common not found in ${PY_BIN}; using pure-Python tokenizer fallback"
+elif ! "${PY_BIN}" -c "import cv2" >/dev/null 2>&1; then
+  log "WARN: opencv (cv2) not found in ${PY_BIN}; multimodal image requests will fail with 500 (rebuild image with mistral-common[opencv])"
+fi
+
 log "http: ${HOST}:${PORT} workers=${HTTP_WORKERS}"
 "${PY_BIN}" "${ROOT}/server/http_server.py" \
   --socket "${SOCK_PATH}" --model-dir "${MODEL_DIR}" --model-name "${MODEL_NAME}" \

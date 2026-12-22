@@ -37,11 +37,13 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-venv curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 # Same Python deps as scripts/setup_wsl.sh: numpy + pillow (tokenizer, PCA sidecar),
-# mistral-common (tokenizer), huggingface_hub (hf CLI for scripts/download_model.sh).
+# opencv-python-headless + mistral-common[opencv] (tokenizer + vision),
+# huggingface_hub (hf CLI for scripts/download_model.sh).
 RUN python3 -m venv /opt/venv \
- && /opt/venv/bin/pip install numpy pillow huggingface_hub \
- && { /opt/venv/bin/pip install --pre "mistral-common>=2.0.0rc1" \
-      || /opt/venv/bin/pip install mistral-common; }
+ && /opt/venv/bin/pip install numpy pillow huggingface_hub opencv-python-headless \
+ && { /opt/venv/bin/pip install --pre "mistral-common[opencv]>=2.0.0rc1" \
+      || /opt/venv/bin/pip install "mistral-common[opencv]"; } \
+ && /opt/venv/bin/python -c "import numpy, PIL, cv2, mistral_common, huggingface_hub"
 WORKDIR /opt/nemochonk
 COPY --from=build /src/build/nemochonk_engine /src/build/libnc_shm.so ./build/
 COPY server ./server
