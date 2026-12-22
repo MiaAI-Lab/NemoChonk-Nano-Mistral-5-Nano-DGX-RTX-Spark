@@ -171,6 +171,46 @@ def _extract_prediction_text(pred: Any) -> str:
     return ""
 
 
+def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
+    """Reject unsupported tool_choice / response_format values instead of silently ignoring them."""
+    if "tool_choice" in body and body["tool_choice"] is not None:
+        tc = body["tool_choice"]
+        if tc != "auto":
+            if tc in ("none", "required"):
+                return (
+                    "tool_choice",
+                    f"Unsupported tool_choice={tc!r}: this server does not enforce tool call "
+                    "constraints (only omitted or 'auto' is supported).",
+                )
+            if isinstance(tc, dict):
+                return (
+                    "tool_choice",
+                    "Unsupported tool_choice: named/object tool_choice constraints are not "
+                    "supported by this server (only omitted or 'auto' is supported).",
+                )
+            return (
+                "tool_choice",
+                f"Invalid tool_choice={tc!r}: expected 'auto' or omitted.",
+            )
+
+    if "response_format" in body and body["response_format"] is not None:
+        rf = body["response_format"]
+        if not isinstance(rf, dict):
+            return (
+                "response_format",
+                f"Invalid response_format={rf!r}: expected an object with type='text' or omitted.",
+            )
+        rf_type = rf.get("type")
+        if rf_type != "text":
+            return (
+                "response_format",
+                f"Unsupported response_format type={rf_type!r}: this server does not enforce "
+                "structured output or JSON constraints (only omitted or {'type': 'text'} is supported).",
+            )
+
+    return None
+
+
 class _ToolCallStreamer:
     """Incrementally converts Mistral Tekken v15 `[TOOL_CALLS]` tokens into OpenAI SSE deltas.
 
@@ -532,6 +572,22 @@ def make_handler(
                 self._send_json(404, {"error": "not found"})
 
         def _handle_chat(self, body: dict[str, Any]) -> None:
+            constraint_err = _validate_chat_constraints(body)
+            if constraint_err is not None:
+                param, msg = constraint_err
+                self._send_json(
+                    400,
+                    {
+                        "error": {
+                            "message": msg,
+                            "type": "invalid_request_error",
+                            "param": param,
+                            "code": "unsupported_parameter",
+                        }
+                    },
+                )
+                return
+
             messages = body.get("messages", [])
             effort = body.get("reasoning_effort", "high")
             tools = body.get("tools")
