@@ -53,7 +53,7 @@ General-purpose serving frameworks (`vLLM`, `SGLang`, `llama.cpp`) treat NemoCho
 
 ## Verified GB10 (`SM121`) Performance
 
-Strict lossless **8-bit MXFP8** default (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`, `mtp=3`, `slots=32`, `ctx=1048576`, `kv_paged=true`, **`55.18 GiB`** GPU weights, **`33 / 33` kernel tests passing**):
+Default via `./start.sh` on DGX Spark: **Track B prefill** (MXFP8 cuBLASLt dense GEMMs + QMMA MoE) with 8-bit MXFP8 weights (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`, `mtp=3`, `slots=32`, `ctx=1048576`, `kv_paged=true`, **`55.18 GiB`** GPU weights, **`33 / 33` kernel tests passing**):
 
 | Workload | Throughput / Latency | Notes |
 |---|---|---|
@@ -62,11 +62,11 @@ Strict lossless **8-bit MXFP8** default (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`
 | **Decode `C=16`** | **`232.1 agg tok/s`** | `247.4–251.4 sum tok/s` |
 | **Decode `C=28`** | **`273.0 agg tok/s`** | `NC_PARTIAL_SPEC_MAX_B=28` |
 | **Decode `C=32`** | **`287.4 – 291.0 agg tok/s`** | `300.35 agg` with opt-in `INT4-g32` trunk |
-| **Track A Prefill (`32K – 256K`)** | **`3,430 – 3,500 tok/s`** | `256K` Needle **PASS** (`73.66s` TTFT) |
-| **Track B Prefill (opt-in)** | **`4,272 tok/s` @ `64K`** | `NC_DENSE_PREFILL_MX8=15 NC_MOE_PREFILL_QMMA=1` |
+| **Track B Prefill (default via `./start.sh` on DGX Spark)** | **`4,272 tok/s` @ `64K`** | `NC_DENSE_PREFILL_MX8=15 NC_MOE_PREFILL_QMMA=1` (opt-out: set both `0`) |
+| **Track A Prefill (strict, opt-out)** | **`3,430 – 3,500 tok/s`** | Engine default; launcher opt-out: `NC_DENSE_PREFILL_MX8=0 NC_MOE_PREFILL_QMMA=0`; `256K` Needle **PASS** (`73.66s` TTFT) |
 | **Dense Causal MQA (`T=2048`, 8L)** | **`10.05 ms` (`1.50×`)** | `BQ=4` + `L2::256B` + `exp2f` (vs `15.08 ms` legacy) |
 | **Decode MQA Split-K (`B=16..32`)** | **`0.0767 ms/layer` (`-8.4%`)** | `L2::256B` + `exp2f` (vs `0.0837 ms`) |
-| **Measured Restart (`ctx=524288`, `slots=8`)** | **`17m 10s`** (`1,030s`) | `86.79 GiB` resident GPU mem (`55.18 GiB` weights, `23.20 GiB` paged FP8 KV+Idx pool / `4,194,304` tok, `5.95 GiB` BF16 shadows) |
+| **Measured Restart (`ctx=524288`, `slots=8`)** | **`17m 10s`** (`1,030s`) | `86.79 GiB` resident GPU mem with strict Track A; `81.00 GiB` with Track B prefill (`5.95 GiB` BF16 shadows drop to `0.02 GiB`; `55.18 GiB` weights, `23.20 GiB` paged FP8 KV+Idx pool / `4,194,304` tok) |
 
 ### sparkDash live benchmarks (`ctx=524288`, `slots=8`)
 
@@ -90,6 +90,10 @@ Strict lossless **8-bit MXFP8** default (`gdp=mxfp8, trunk=mxfp8, lm_head=mxfp8`
 | **`64k`** | **`3,512.0 tok/s`** | `18.89 s` | `65,567` |
 | **`128k`** | **`3,494.1 tok/s`** | `37.74 s` | `131,102` |
 | **`256k`** | **`3,440.1 tok/s`** | `76.43 s` | `262,172` |
+
+*The sparkDash prefill table above was measured with strict Track A; Track B prefill (launcher default on DGX Spark) is ~22% faster on GB10 (4,270–4,520 tok/s across 2K–64K prompts vs 3,040–3,520 tok/s for Track A).*
+
+*Track B prefill quantizes prefill activations to MXFP8 and runs the routed MoE via native QMMA (`E4M3 × E2M1`) instead of the bitwise-exact BF16 shadow path. On a 26-task greedy QA/needle suite both tracks scored 26/26 with identical answers, while open-ended greedy generations are not bit-identical to Track A. Set `NC_DENSE_PREFILL_MX8=0 NC_MOE_PREFILL_QMMA=0` to restore strict Track A. The engine/CLI default remains strict Track A (`33 / 33` kernel tests unchanged).*
 
 *Trade-offs worth noting:* `nemochonk-engine` is intentionally **single-GPU** and **model-specific** (multi-GPU TP/EP and general multi-model serving are out of scope). Initial cold startup performs on-the-fly quantization and `W2StripeK32` repacking from safetensors (~17 min measured on RTX Spark N1X / SM121), which takes longer than pre-quantized checkpoint formats.
 
@@ -203,6 +207,8 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_W2_KMAJOR` | `1` | Single-copy `W2StripeK32` sparse ReLU² MoE W2 |
 | `NC_DSA_SHARED_PREFIX` | `1` | CUDA-graph-safe 4-query shared-prefix DSA scorer |
 | `NC_DSA_DENSE_BQ4` | `1` | Dense causal `BQ=4` Flash-MQA prefill (`exp2f`, `L2::256B`) |
+| `NC_DENSE_PREFILL_MX8` | `15` via `start.sh` on DGX Spark; engine default `0` | Track B dense prefill mask (bits: `1` FFN, `2` SMQA, `4` GDP `wo`, `8` GDP `wqkv_gate`); `0` = strict Track A |
+| `NC_MOE_PREFILL_QMMA` | `1` via `start.sh` on DGX Spark; engine default `0` | Track B QMMA.SF (`E4M3 × E2M1`) MoE prefill; `0` = BF16 TC |
 | `NC_STREAM_PRIO` | `1` | High-priority main stream / low-priority MoE stream |
 | `NC_PARTIAL_SPEC_MAX_B` | `28` | Max concurrency for partial speculative drafting (`R <= 32`) |
 

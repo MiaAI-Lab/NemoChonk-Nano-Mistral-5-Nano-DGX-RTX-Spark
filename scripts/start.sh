@@ -9,6 +9,17 @@ source "${ROOT}/scripts/banner.sh"
 
 resolve_model_dir
 
+# On DGX/RTX Spark (compute capability 12.1), default the launcher to Track B prefill
+# (MXFP8 cuBLASLt dense GEMMs + QMMA.SF MoE, ~22% faster prefill on GB10). The engine and
+# CLI defaults stay strict Track A; set both flags to 0 to force strict Track A here too.
+if [[ -z "${NC_DENSE_PREFILL_MX8+x}" && -z "${NC_MOE_PREFILL_QMMA+x}" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  _nc_cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  if [[ "${_nc_cap}" == "12.1" ]]; then
+    export NC_DENSE_PREFILL_MX8=15
+    export NC_MOE_PREFILL_QMMA=1
+  fi
+fi
+
 USE_SYSTEMD=0
 if command -v systemd-run >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
   USE_SYSTEMD=1
