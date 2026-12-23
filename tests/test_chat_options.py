@@ -138,7 +138,8 @@ class ChatOptionsTest(unittest.TestCase):
                 status, _, _ = self.post(output, messages=messages, tools=tools, tool_choice=mode)
                 self.assertEqual(status, 200)
                 self.tokenizer.encode_chat.assert_called_once_with(
-                    messages, reasoning_effort="high", tools=[archive] if mode == choice else tools)
+                    messages, reasoning_effort="high", tools=[archive] if mode == choice else tools,
+                    continue_final=False)
                 if mode == choice:
                     req = self.engine.stream_tokens.call_args.args[0]
                     self.assertEqual(req["tool_header_ids"], [START, *b"lookup_archive", ARGS])

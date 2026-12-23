@@ -7,6 +7,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 ### Added
 - **Thinking budget** (`server/http_server.py`): a request's `thinking_budget`, or `NC_THINKING_BUDGET`, caps a reply's reasoning. At the cap the engine request ends and a second one continues from the prompt, the reasoning so far and `[/THINK]`, so the model answers. Off by default. Usage reports `completion_tokens_details.reasoning_tokens`.
 
+- **Continuing an assistant reply** (`continue_final_message`, or `add_generation_prompt: false`): a request that ends with an assistant message continues it, with no end of turn. A leading `<think>` block in it is the reasoning, closed by `</think>` or still open, as OpenAI-compatible gateways send it back. Such a request answered 500 (`Expected last role User or Tool`).
 ### Fixed
 - **Replies without `max_tokens` stopped at 2,048 tokens** with `finish_reason` `"stop"`. Effort-high thinking spends that before answering. They now get the rest of the context window (or `NC_DEFAULT_MAX_TOKENS`), and a reply cut off by its cap reports `"length"`.
 - **Abandoned non-streamed requests kept generating**: the server now checks the client every 5 s and ends the engine request once it has gone. This also removes the 600 s IPC timeout on queued non-streamed requests.

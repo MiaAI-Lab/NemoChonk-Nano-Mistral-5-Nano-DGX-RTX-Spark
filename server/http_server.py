@@ -23,7 +23,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools
+from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools, split_think_prefix
 
 
 class ShmImageRingClient:
@@ -417,6 +417,7 @@ def _generate(
     think_ids: tuple[int, int],
     budget: int = 0,
     gone: Any = None,
+    in_think: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """The engine's events for a chat request, with a thinking budget and an end for abandoned requests.
 
@@ -425,12 +426,12 @@ def _generate(
     model answers next. `gone`, when given, is asked on every keepalive and at most once a second while tokens flow (a
     busy engine sends no keepalives), and ends the request with a `gone` event once the client has left. Keepalives
     are passed on. The done event counts the whole reply: the original prompt, every generated token, and its
-    reasoning_tokens.
+    reasoning_tokens. `in_think` says the prompt ends inside an open think block (a continued reply).
     """
     think_open, think_close = think_ids
     prompt = list(req["prompt_ids"])
     generated: list[int] = []
-    in_think, reasoning, cut = False, 0, False
+    reasoning, cut = 0, False
     asked = time.monotonic()
     cur = req
     while True:
@@ -680,12 +681,21 @@ def make_handler(
                 selected = body["tool_choice"]["function"]["name"]
                 tools = [tool for tool in tools if tool["function"]["name"] == selected]
 
+            # continue_final_message (or vLLM's add_generation_prompt: false) continues a final assistant message.
+            # Its reasoning comes as `<think>` text; one left open means the reply starts inside the think block
+            last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+            continue_final = last.get("role") == "assistant" and not last.get("tool_calls") and (
+                bool(body.get("continue_final_message")) or body.get("add_generation_prompt") is False)
+            thinking, closed, _ = split_think_prefix(str(last.get("content") or "")) if continue_final else (None, True, "")
+            open_think = thinking is not None and not closed
+
             tmp_img_paths: list[str] = []
             sse_open = False
             shm_slots: list[int] = []
             shm_gens: list[int] = []
             try:
-                prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools)
+                prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools,
+                                                           continue_final=continue_final)
                 img_descs: list[dict[str, Any]] = []
                 if images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
@@ -754,7 +764,7 @@ def make_handler(
                     self.end_headers()
                     sse_open = True
 
-                    in_think = False
+                    in_think = open_think
                     tc_streamer = _ToolCallStreamer()
                     utf8_pending: list[int] = []
                     sse_buf = bytearray()
@@ -782,7 +792,7 @@ def make_handler(
                     stream_closed = False
                     finished = False
                     saw_eos = False
-                    for ev in _generate(client, req, think_ids, budget):
+                    for ev in _generate(client, req, think_ids, budget, in_think=open_think):
                         if ev.get("keepalive"):
                             if sse_buf:
                                 if not _write_sse(sse_buf):
@@ -920,7 +930,7 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
                 saw_eos = False
-                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone):
+                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone, in_think=open_think):
                     if "token" in ev:
                         tok = int(ev["token"])
                         if tok == no_call:
@@ -952,7 +962,8 @@ def make_handler(
                         return
                     reasoning, content = None, None
                 else:
-                    reasoning, content, tool_calls = tokenizer.split_reply(gen_ids)
+                    reasoning, content, tool_calls = tokenizer.split_reply(
+                        [think_ids[0], *gen_ids] if open_think else gen_ids)
                 msg: dict[str, Any] = {"role": "assistant", "content": content or (None if tool_calls else "")}
                 if reasoning is not None:
                     msg["reasoning"] = reasoning

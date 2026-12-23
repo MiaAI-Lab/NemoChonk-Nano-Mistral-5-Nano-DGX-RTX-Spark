@@ -104,6 +104,20 @@ def new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:24]}"
 
 
+def split_think_prefix(content: str) -> tuple[str | None, bool, str]:
+    """`(thinking, closed, text)` of a partial assistant reply that a client asks to continue. A reply that starts
+    with `<think>` carries its reasoning as text, the way OpenAI-compatible gateways send it back; without a
+    `</think>` the reasoning is still open."""
+    stripped = content.lstrip()
+    if not stripped.startswith("<think>"):
+        return None, True, content
+    inner = stripped[len("<think>"):]
+    if "</think>" not in inner:
+        return inner.lstrip("\n"), False, ""
+    thinking, text = inner.split("</think>", 1)
+    return thinking.strip("\n"), True, text.lstrip("\n")
+
+
 def pair_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Give every tool call a result before the conversation moves on, as mistral_common requires.
 
@@ -188,10 +202,13 @@ class TekkenTokenizer:
         messages: list[dict[str, Any]],
         reasoning_effort: str = "high",
         tools: list[dict[str, Any]] | None = None,
+        continue_final: bool = False,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
-        """Return `(token_ids, preprocessed_images)` where each image is `(H, W, chw_f32_bytes)`."""
+        """Return `(token_ids, preprocessed_images)` where each image is `(H, W, chw_f32_bytes)`.
+
+        With `continue_final`, a final assistant message is a prefix the model continues, with no end of turn."""
         if self._mc_tok is not None:
-            return self._encode_chat_mistral_common(messages, reasoning_effort, tools)
+            return self._encode_chat_mistral_common(messages, reasoning_effort, tools, continue_final)
         if tools or any(m.get("role") == "tool" or m.get("tool_calls") for m in messages):
             raise ValueError("tool calls need mistral_common, the fallback template has none (run ./scripts/setup_wsl.sh)")
         return self._encode_chat_fallback(messages)
@@ -201,7 +218,9 @@ class TekkenTokenizer:
         messages: list[dict[str, Any]],
         reasoning_effort: str,
         tools: list[dict[str, Any]] | None,
+        continue_final: bool = False,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
+        from mistral_common.protocol.instruct.chunk import ThinkChunk  # type: ignore
         from mistral_common.protocol.instruct.messages import (  # type: ignore
             AssistantMessage,
             ImageChunk,
@@ -228,7 +247,8 @@ class TekkenTokenizer:
             return chunks
 
         mc_msgs = []
-        for m in pair_tool_results(messages):
+        paired = pair_tool_results(messages)
+        for mi, m in enumerate(paired):
             role = m.get("role", "user")
             content = m.get("content", "")
             if role == "system":
@@ -270,6 +290,13 @@ class TekkenTokenizer:
                 # mistral_common rejects assistant messages with neither content nor tool_calls
                 # (e.g. a turn cancelled after reasoning tokens, before any text). Skip them.
                 if not str(content).strip() and not mc_tcs:
+                    continue
+                if continue_final and mi == len(paired) - 1 and not mc_tcs:
+                    thinking, closed, text = split_think_prefix(str(content))
+                    if thinking is not None:
+                        parts: list[Any] = [ThinkChunk(thinking=thinking, closed=closed)]
+                        content = parts + [TextChunk(text=text)] if closed and text else parts
+                    mc_msgs.append(AssistantMessage(content=content, prefix=True))
                     continue
                 mc_msgs.append(AssistantMessage(content=content, tool_calls=mc_tcs))
             elif role == "tool":
