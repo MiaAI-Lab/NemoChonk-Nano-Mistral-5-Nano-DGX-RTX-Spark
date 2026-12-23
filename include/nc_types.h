@@ -64,6 +64,8 @@ struct LinearWeight {
     __nv_bfloat16* bf16_shadow = nullptr; // Round 3 Bet 1A: optional VRAM-gated pre-dequant BF16 shadow (M > 16)
     uint8_t* scale_lt          = nullptr; // Round 3 Bet 1B: optional 128x4 cuBLASLt MXFP8 tiled scales (M > 16)
     bool mx8_rebase_ok         = false;   // Round 8 W1B: certified all UE8M0 scales in {0} U [10,142] & finite FP8
+    void* data_mx4             = nullptr; // Optional MXFP4 decode copy (TRUNK_QUANT=mxfp4 dual path; prefill uses main MXFP8)
+    uint8_t* scale_mx4         = nullptr;
 
     size_t data_bytes() const {
         if (mode == WeightQuantMode::BF16)  return static_cast<size_t>(N) * K * 2;

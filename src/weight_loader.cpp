@@ -298,7 +298,8 @@ bool load_linear_stacked(
     LinearWeight& out,
     __nv_bfloat16* staging_bf16,
     float* staging_qscale,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool also_build_mx4 = false)
 {
     out.N = N;
     out.K = K;
@@ -354,12 +355,21 @@ bool load_linear_stacked(
     // 3. Allocate final quantized GPU buffer & quantize on GPU!
     out.data  = alloc_gpu(w, out.data_bytes());
     out.scale = static_cast<uint8_t*>(alloc_gpu(w, out.scale_bytes()));
+    const bool build_mx4 = also_build_mx4 && (target_mode == WeightQuantMode::MXFP8);
+    if (build_mx4) {
+        out.data_mx4  = alloc_gpu(w, static_cast<size_t>(N) * (K / 2));
+        out.scale_mx4 = static_cast<uint8_t*>(alloc_gpu(w, static_cast<size_t>(N) * (K / 32)));
+    }
 
     if (target_mode == WeightQuantMode::MXFP8) {
         launch_quantize_bf16_to_mxfp8(
             bf16_dst, has_ckpt_scales ? staging_qscale : nullptr,
             static_cast<uint8_t*>(out.data), out.scale, N, K, stream);
         launch_certify_mxfp8_rebase(out, stream);
+        if (build_mx4) {
+            launch_quantize_bf16_to_mxfp4(
+                bf16_dst, static_cast<uint8_t*>(out.data_mx4), out.scale_mx4, N, K, stream);
+        }
     } else if (is_int4_quant(target_mode)) {
         launch_quantize_bf16_to_int4(
             bf16_dst, static_cast<uint8_t*>(out.data), out.scale,
@@ -380,7 +390,8 @@ bool load_sparse_mqa(
     SparseMqaLayerWeights& smqa,
     __nv_bfloat16* staging_bf16,
     float* staging_qscale,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool dual_mx4 = false)
 {
     // Round 8 W3A (E32 hybrid policy): Keep sensitive 8x Sparse MQA projections (240 MB total) in MXFP8
     // when trunk_quant is INT4-g32/g16 (preserves 98% GSM8K & 1M Needle; override with NC_SMQA_INT4=1).
@@ -388,21 +399,21 @@ bool load_sparse_mqa(
         const char* e = std::getenv("NC_SMQA_INT4");
         return e ? (std::atoi(e) != 0) : false;
     }();
-    WeightQuantMode smqa_mode = (is_int4_quant(trunk_mode) && !env_smqa_int4)
-        ? WeightQuantMode::MXFP8 : trunk_mode;
+    WeightQuantMode smqa_mode = dual_mx4 ? WeightQuantMode::MXFP8
+        : ((is_int4_quant(trunk_mode) && !env_smqa_int4) ? WeightQuantMode::MXFP8 : trunk_mode);
 
     if (!load_linear_stacked(
             arc, w,
             {pfx + ".attention.wq.weight", pfx + ".attention.wk.weight", pfx + ".attention.wv.weight"},
             {pfx + ".attention.wq.qscale_weight", pfx + ".attention.wk.qscale_weight", pfx + ".attention.wv.qscale_weight"},
-            4608, 3072, smqa_mode, smqa.wqkv, staging_bf16, staging_qscale, stream))
+            4608, 3072, smqa_mode, smqa.wqkv, staging_bf16, staging_qscale, stream, dual_mx4))
         return false;
 
     if (!load_linear_stacked(
             arc, w,
             {pfx + ".attention.wo.weight"},
             {pfx + ".attention.wo.qscale_weight"},
-            3072, 4096, smqa_mode, smqa.wo, staging_bf16, staging_qscale, stream))
+            3072, 4096, smqa_mode, smqa.wo, staging_bf16, staging_qscale, stream, dual_mx4))
         return false;
 
     smqa.idx_q_norm_w = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".attention.indexer.q_input_norm.weight", stream);
@@ -414,7 +425,7 @@ bool load_sparse_mqa(
             arc, w,
             {pfx + ".attention.indexer.wq_b.weight"},
             {pfx + ".attention.indexer.wq_b.qscale_weight"},
-            512, 3072, smqa_mode, smqa.idx_wq_b, staging_bf16, staging_qscale, stream))
+            512, 3072, smqa_mode, smqa.idx_wq_b, staging_bf16, staging_qscale, stream, dual_mx4))
         return false;
 
     if (!load_linear_stacked(
@@ -441,6 +452,8 @@ bool load_moe_layer(
     if (has_wide_shortcut) {
         moe.shortcut_read_logit = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".shortcut_moe_reader.read_logit", stream);
     }
+    const bool dual_trunk_mx4 = (rt.trunk_quant == WeightQuantMode::MXFP4);
+    const WeightQuantMode trunk_main_mode = dual_trunk_mx4 ? WeightQuantMode::MXFP8 : rt.trunk_quant;
     moe.shortcut_norm = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".shortcut_moe_pre_norm.weight", stream);
     moe.gate_weight   = upload_tensor<__nv_bfloat16>(arc, w, pfx + ".gate.weight", stream);
     moe.router_biases = upload_tensor<float>(arc, w, pfx + ".router_biases", stream);
@@ -458,12 +471,12 @@ bool load_moe_layer(
 
     if (!load_linear_stacked(
             arc, w, {pfx + ".shared_experts.w1.weight"}, {pfx + ".shared_experts.w1.qscale_weight"},
-            4096, 3072, rt.trunk_quant, moe.shared_w1, staging_bf16, staging_qscale, stream))
+            4096, 3072, trunk_main_mode, moe.shared_w1, staging_bf16, staging_qscale, stream, dual_trunk_mx4))
         return false;
 
     if (!load_linear_stacked(
             arc, w, {pfx + ".shared_experts.w2.weight"}, {pfx + ".shared_experts.w2.qscale_weight"},
-            3072, 4096, rt.trunk_quant, moe.shared_w2, staging_bf16, staging_qscale, stream))
+            3072, 4096, trunk_main_mode, moe.shared_w2, staging_bf16, staging_qscale, stream, dual_trunk_mx4))
         return false;
 
     // Stack all 512 packed MXFP4 routed experts directly into contiguous GPU buffers
@@ -800,6 +813,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
     }
 
     // 3. Load all 40 Decoder Blocks (mapped from 72 sublayers)
+    const bool dual_trunk_mx4 = (rt.trunk_quant == WeightQuantMode::MXFP4);
+    const WeightQuantMode trunk_main_mode = dual_trunk_mx4 ? WeightQuantMode::MXFP8 : rt.trunk_quant;
     for (size_t bi = 0; bi < w.block_specs.size(); ++bi) {
         const auto& spec = w.block_specs[bi];
         auto& blk = w.blocks[bi];
@@ -867,7 +882,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             blk.gdp.dt_bias = upload_tensor<__nv_bfloat16>(arc, w, mpfx + ".attention.decay.dt_bias", stream);
             blk.gdp.o_norm  = upload_tensor<__nv_bfloat16>(arc, w, mpfx + ".attention.o_norm.weight", stream);
         } else {
-            if (!load_sparse_mqa(arc, w, mpfx, rt.trunk_quant, blk.smqa, staging_bf16, staging_qscale, stream)) {
+            if (!load_sparse_mqa(arc, w, mpfx, rt.trunk_quant, blk.smqa, staging_bf16, staging_qscale, stream, dual_trunk_mx4)) {
                 cleanup_staging(); return false;
             }
         }
@@ -886,10 +901,10 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             if (spec.ffn == FfnType::DENSE) {
                 if (!load_linear_stacked(
                         arc, w, {fpfx + ".ffn.ffn.w1.weight"}, {fpfx + ".ffn.ffn.w1.qscale_weight"},
-                        12288, 3072, rt.trunk_quant, blk.dense_ffn.w1, staging_bf16, staging_qscale, stream) ||
+                        12288, 3072, trunk_main_mode, blk.dense_ffn.w1, staging_bf16, staging_qscale, stream, dual_trunk_mx4) ||
                     !load_linear_stacked(
                         arc, w, {fpfx + ".ffn.ffn.w2.weight"}, {fpfx + ".ffn.ffn.w2.qscale_weight"},
-                        3072, 12288, rt.trunk_quant, blk.dense_ffn.w2, staging_bf16, staging_qscale, stream)) {
+                        3072, 12288, trunk_main_mode, blk.dense_ffn.w2, staging_bf16, staging_qscale, stream, dual_trunk_mx4)) {
                     cleanup_staging(); return false;
                 }
             } else {
@@ -914,8 +929,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
 
         if (!load_linear_stacked(
                 arc, w, {"mtp_linear.weight"}, {"mtp_linear.qscale_weight"},
-                3072, 6144, rt.trunk_quant, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream) ||
-            !load_sparse_mqa(arc, w, "mtp_layers.0", rt.trunk_quant, w.mtp.smqa, staging_bf16, staging_qscale, stream) ||
+                3072, 6144, trunk_main_mode, w.mtp.mtp_linear, staging_bf16, staging_qscale, stream, dual_trunk_mx4) ||
+            !load_sparse_mqa(arc, w, "mtp_layers.0", rt.trunk_quant, w.mtp.smqa, staging_bf16, staging_qscale, stream, dual_trunk_mx4) ||
             !load_moe_layer(arc, w, "mtp_layers.0", false, rt, w.mtp.moe, staging_bf16, staging_qscale, stream)) {
             cleanup_staging(); return false;
         }

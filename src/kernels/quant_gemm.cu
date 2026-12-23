@@ -2543,7 +2543,7 @@ void warmup_quant_gemm_kernels() {
     cudaFuncSetAttribute(gemv_int4_tc_kernel<16, 2, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 }
 
-void launch_linear(
+static void launch_linear_impl(
     cublasLtHandle_t lt_handle,
     const __nv_bfloat16* X,
     const LinearWeight& W,
@@ -2866,6 +2866,33 @@ void launch_cublas_bf16_gemm(
     cudaStream_t stream)
 {
     run_cublas_bf16_gemm_impl(X, W, Y, M, N, K, ldy, accumulate_y, stream);
+}
+
+void launch_linear(
+    cublasLtHandle_t lt_handle,
+    const __nv_bfloat16* X,
+    const LinearWeight& W,
+    __nv_bfloat16* Y,
+    __nv_bfloat16* scratch_w_bf16,
+    size_t scratch_bytes,
+    int M,
+    bool accumulate_y,
+    cudaStream_t stream)
+{
+    if (M > 0 && M <= 32 && W.data_mx4 != nullptr && W.scale_mx4 != nullptr) {
+        LinearWeight W4 = W;
+        W4.mode = WeightQuantMode::MXFP4;
+        W4.data = W.data_mx4;
+        W4.scale = W.scale_mx4;
+        W4.scale_lt = nullptr;
+        W4.bf16_shadow = nullptr;
+        W4.mx8_rebase_ok = false;
+        W4.data_mx4 = nullptr;
+        W4.scale_mx4 = nullptr;
+        launch_linear_impl(lt_handle, X, W4, Y, scratch_w_bf16, scratch_bytes, M, accumulate_y, stream);
+        return;
+    }
+    launch_linear_impl(lt_handle, X, W, Y, scratch_w_bf16, scratch_bytes, M, accumulate_y, stream);
 }
 
 void launch_linear_f32_out(
