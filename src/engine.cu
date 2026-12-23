@@ -3791,6 +3791,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         bool prefill_done = false;
         bool mtp_synced   = false;
         bool restored_exact_prompt = false;
+        // The last emitted token reached the thinking budget: [/THINK] is the next token. A draft step truncates its
+        // accepted drafts there; set at the end of a step (or by the first token), the next step verifies only
+        // cur_tok and replaces its sample
+        bool close_think_next = false;
 
         // Per-session prefix & adaptive speculative decoding state
         std::vector<int> committed_tokens;
@@ -3822,8 +3826,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (owns_img_idx && d_img_embed_idx_full) cudaFree(d_img_embed_idx_full);
         }
 
+        // Callers count tok in stats.generated_tokens first
         bool emit(int tok) {
             if (!req.tool_header.advance(tok)) return false;
+            if (req.think_budget.reached(tok, stats.generated_tokens, req.params.max_tokens)) close_think_next = true;
             return !req.on_token || req.on_token(tok);
         }
 
@@ -4977,6 +4983,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 used_k[b] = 0;
                 masking_header = true;
             }
+            // cur_tok reached the thinking budget: verify it alone, and [/THINK] replaces the sample after it
+            if (active[dec_slots[b]]->close_think_next) used_k[b] = 0;
             if (depth_in[b].copy_k > 0 && used_k[b] > 0) {
                 used_copy_draft[b] = true;
             } else if (used_k[b] > 0) {
@@ -5600,10 +5608,18 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     stopped = true;
                     break;
                 }
+                // This draft reached the thinking budget: the step ends at it as if the next draft were rejected,
+                // so the commit, GDP snapshot and MTP catch-up below see `accepted` drafts
+                if (sess.close_think_next) break;
             }
 
             if (!stopped) {
-                last_slot = tau;
+                last_slot = accepted;
+                if (sess.close_think_next) {
+                    // [/THINK] in place of the sample, like a rejected draft's replacement: it is the next input
+                    ntok = sess.req.think_budget.close_id();
+                    sess.close_think_next = false;
+                }
                 sess.cur_tok = ntok;
                 sess.stats.generated_tokens++;
                 total_newly_emitted++;

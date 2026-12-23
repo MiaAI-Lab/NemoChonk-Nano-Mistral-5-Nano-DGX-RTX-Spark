@@ -426,67 +426,45 @@ def _generate(
 ) -> Iterator[dict[str, Any]]:
     """The engine's events for a chat request, with a thinking budget and an end for abandoned requests.
 
-    With budget > 0, once the reply has thought for that many tokens the engine request ends (closing its socket
-    aborts it, src/main.cpp) and a second one continues from the prompt, the reasoning so far and `[/THINK]`, so the
-    model answers next. `gone`, when given, is asked on every keepalive and at most once a second while tokens flow (a
-    busy engine sends no keepalives), and ends the request with a `gone` event once the client has left. Keepalives
-    are passed on. The done event counts the whole reply: the original prompt, every generated token, and its
-    reasoning_tokens. `in_think` says the prompt ends inside an open think block (a continued reply).
+    The engine keeps the budget (src/engine.cu): once the reply has thought for `budget` tokens it makes `[/THINK]`
+    the next token, so the model answers next. The reply stays one engine request, and no reasoning is prefilled
+    twice. `gone`, when given, is asked on every keepalive and at most once a second while tokens flow (a busy
+    engine sends no keepalives), and ends the request with a `gone` event once the client has left. Keepalives are
+    passed on. The done event gains the reply's reasoning_tokens. `in_think` says the prompt ends inside an open
+    think block (a continued reply). An engine error event raises EngineError.
     """
     think_open, think_close = think_ids
-    prompt = list(req["prompt_ids"])
-    generated: list[int] = []
-    reasoning, cut = 0, False
+    req = dict(req, think_ids=[think_open, think_close], thinking_budget=max(0, int(budget)), in_think=int(in_think))
+    reasoning = 0
     asked = time.monotonic()
-    cur = req
-    while True:
-        events = client.stream_tokens(cur, keepalive_s=5.0)
-        resume = False
-        try:
-            for ev in events:
-                if gone is not None and (ev.get("keepalive") or time.monotonic() - asked >= 1.0):
-                    asked = time.monotonic()
-                    if gone():
-                        yield {"gone": True}
-                        return
-                if ev.get("keepalive"):
-                    yield ev
-                    continue
-                if "error" in ev:
-                    raise EngineError(str(ev["error"]))
-                if ev.get("done"):
-                    ev["reasoning_tokens"] = reasoning
-                    if cut:
-                        ev["prompt_tokens"] = len(prompt)
-                        ev["generated_tokens"] = len(generated)
-                        ev["cached_tokens"] = min(int(ev.get("cached_tokens", 0)), len(prompt))
-                    yield ev
+    events = client.stream_tokens(req, keepalive_s=5.0)
+    try:
+        for ev in events:
+            if gone is not None and (ev.get("keepalive") or time.monotonic() - asked >= 1.0):
+                asked = time.monotonic()
+                if gone():
+                    yield {"gone": True}
                     return
-                if "token" not in ev:
-                    yield ev
-                    continue
+            if ev.get("keepalive"):
+                yield ev
+                continue
+            if "error" in ev:
+                raise EngineError(str(ev["error"]))
+            if ev.get("done"):
+                ev["reasoning_tokens"] = reasoning
+                yield ev
+                return
+            if "token" in ev:
                 tok = int(ev["token"])
-                generated.append(tok)
                 if tok == think_open:
                     in_think = True
                 elif tok == think_close:
                     in_think = False
                 elif in_think:
                     reasoning += 1
-                yield ev
-                if in_think and 0 < budget <= reasoning and not cut:
-                    left = int(req["max_tokens"]) - len(generated) - 1
-                    if left <= 0:
-                        continue  # the reply ends at max_tokens anyway
-                    cut, in_think, resume = True, False, True
-                    break
-        finally:
-            events.close()
-        if not resume:
-            return
-        generated.append(think_close)
-        yield {"token": think_close, "_flush": True}
-        cur = dict(req, prompt_ids=prompt + generated, max_tokens=int(req["max_tokens"]) - len(generated))
+            yield ev
+    finally:
+        events.close()
 
 
 def _num(body: dict[str, Any], key: str, default: float) -> float:

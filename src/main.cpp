@@ -511,6 +511,11 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 creq.params.seed        = static_cast<uint64_t>(extract_json_num(req, "seed", 42));
                 creq.params.greedy      = (creq.params.temperature <= 1e-6f);
                 creq.params.stop_token_ids = extract_json_int_array(req, "stop_ids");
+                const std::vector<int> think_ids = extract_json_int_array(req, "think_ids");
+                if (think_ids.size() == 2) {
+                    creq.think_budget.init(static_cast<int>(extract_json_num(req, "thinking_budget", 0)),
+                                           think_ids[0], think_ids[1], extract_json_num(req, "in_think", 0) != 0);
+                }
 
                 if (use_async) {
                     auto conn = async_writer.register_conn(cli);

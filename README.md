@@ -263,6 +263,8 @@ Run the host tests without a GPU from the repository root.
 ```sh
 mkdir -p build
 c++ -std=c++17 -Iinclude tests/test_tool_choice.cpp -o build/test_tool_choice
+c++ -std=c++17 -Iinclude tests/test_think_budget.cpp -o build/test_think_budget
+build/test_think_budget
 build/test_tool_choice
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```

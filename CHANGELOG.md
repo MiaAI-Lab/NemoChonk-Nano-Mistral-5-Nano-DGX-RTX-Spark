@@ -5,7 +5,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 ## Unreleased
 
 ### Added
-- **Thinking budget** (`server/http_server.py`): a request's `thinking_budget`, or `NC_THINKING_BUDGET`, caps a reply's reasoning. At the cap the engine request ends and a second one continues from the prompt, the reasoning so far and `[/THINK]`, so the model answers. Off by default. Usage reports `completion_tokens_details.reasoning_tokens`.
+- **Thinking budget** (`server/http_server.py`): a request's `thinking_budget`, or `NC_THINKING_BUDGET`, caps a reply's reasoning. At the cap the engine makes `[/THINK]` the next token (`src/engine.cu`), so the model answers. Off by default. Usage reports `completion_tokens_details.reasoning_tokens`.
 
 - **Continuing an assistant reply** (`continue_final_message`, or `add_generation_prompt: false`): a request that ends with an assistant message continues it, with no end of turn. A leading `<think>` block in it is the reasoning, closed by `</think>` or still open, as OpenAI-compatible gateways send it back. Such a request answered 500 (`Expected last role User or Tool`).
 ### Fixed
@@ -29,6 +29,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - **Request fields**: `temperature`, `top_p` or `min_p` sent as `null` answered 500 and now take their defaults. `parallel_tool_calls: false` was ignored; the reply now keeps its first call. Unseeded requests drew their seed from the millisecond clock, and `/v1/completions` used 42, so identical unseeded requests could repeat a sample; they now get a random seed.
 - **A request could hang forever when the engine reused a socket fd** (`src/main.cpp`): the IPC writer closed a finished connection before it erased the fd from its map. A request accepted on the same fd number in between lost its entry, so its tokens were never sent, and the fd's hang-up event spun the IO thread. The writer now erases first, only while the entry is still that connection, and skips an event that belongs to the closed connection.
 - **An image the engine could not read was dropped silently** (`src/main.cpp`): when the shared-memory ring read failed and no file was given, the request went on without that image, its `[IMG]` tokens stayed in the prompt, and the next image's embeddings shifted into its span. The engine now answers such a request with an error event, and the server turns any engine error event into a 500 (or an SSE `error` event and `[DONE]`) that carries the engine's message.
+- **A reply that reached the thinking budget prefilled its reasoning again**: the server ended the engine request at the cap and sent the prompt, the reasoning and `[/THINK]` as a second one, which matched the end-of-reply cache entry only when the cut lost no tokens of its decode step, 21% of hits by our estimate. At an 8,000-token budget a miss cost 1.8 s of prefill. The request now carries the budget and the `[THINK]`/`[/THINK]` ids, and the engine counts the reasoning it emits. At the budget it ends the decode step at that token and makes `[/THINK]` the next one, as it replaces a rejected draft, so the reply stays one request. Usage no longer clamps `cached_tokens` to the prompt.
 
 ## v1.03 — 2026-12-23
 

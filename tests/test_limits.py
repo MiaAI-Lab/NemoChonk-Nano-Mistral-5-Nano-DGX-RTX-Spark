@@ -22,7 +22,8 @@ WINDOW = 4096
 
 
 class ScriptedEngine:
-    """Replays [THINK] t*n [/THINK] answer EOS per request, or only the answer once the prompt ends in [/THINK]."""
+    """Replays [THINK] t*n [/THINK] answer EOS, with the reasoning closed at the request's thinking_budget as the
+    engine does (src/engine.cu): when the budget token leaves room for one more token, [/THINK] comes next."""
 
     def __init__(self, think_len, keepalives=0, eos=True, done=True):
         self.requests, self.closed = [], 0
@@ -36,10 +37,10 @@ class ScriptedEngine:
         try:
             for _ in range(self.keepalives):
                 yield {"keepalive": True}
-            if req["prompt_ids"][-1] == END:
-                toks = [*ANSWER]
-            else:
-                toks = [THINK, *[100] * self.think_len, END, *ANSWER]
+            think_len, budget = self.think_len, req.get("thinking_budget", 0)
+            if 0 < budget < think_len and budget + 2 < req["max_tokens"]:
+                think_len = budget
+            toks = [THINK, *[100] * think_len, END, *ANSWER]
             if self.eos:
                 toks.append(EOS)
             toks = toks[: req["max_tokens"]]
@@ -66,26 +67,33 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(toks, [THINK, *[100] * 50, END, *ANSWER, EOS])
         self.assertEqual((done["reasoning_tokens"], done["generated_tokens"], len(engine.requests)), (50, 55, 1))
 
-    def test_budget_closes_the_reasoning_and_resumes(self):
+    def test_budget_goes_to_the_engine_in_one_request(self):
         engine = ScriptedEngine(think_len=50)
         toks, done = generate(engine, budget=10)
         self.assertEqual(toks, [THINK, *[100] * 10, END, *ANSWER, EOS])
-        self.assertEqual((len(engine.requests), engine.closed), (2, 2))
-        second = engine.requests[1]
-        self.assertEqual(second["prompt_ids"], [1, 7, 8, THINK, *[100] * 10, END])
-        self.assertEqual(second["max_tokens"], 1000 - 12)
+        self.assertEqual((len(engine.requests), engine.closed), (1, 1))
+        req = engine.requests[0]
+        self.assertEqual((req["thinking_budget"], req["think_ids"], req["in_think"]), (10, [THINK, END], 0))
+        self.assertEqual(req["prompt_ids"], [1, 7, 8])
         self.assertEqual((done["prompt_tokens"], done["generated_tokens"], done["reasoning_tokens"]), (3, 15, 10))
-        self.assertLessEqual(done["cached_tokens"], 3)
+        self.assertEqual(done["cached_tokens"], 2)  # the engine's count, no longer clamped to the prompt
+
+    def test_without_a_budget_the_engine_still_gets_the_think_ids(self):
+        engine = ScriptedEngine(think_len=5)
+        list(_generate(engine, {"prompt_ids": [1], "max_tokens": 100}, (THINK, END), in_think=True))
+        req = engine.requests[0]
+        self.assertEqual((req["thinking_budget"], req["think_ids"], req["in_think"]), (0, [THINK, END], 1))
 
     def test_budget_above_the_reasoning_changes_nothing(self):
         engine = ScriptedEngine(think_len=5)
         _, done = generate(engine, budget=10)
         self.assertEqual((len(engine.requests), done["reasoning_tokens"]), (1, 5))
 
-    def test_max_tokens_inside_the_reasoning_does_not_resume(self):
+    def test_max_tokens_inside_the_reasoning_counts_the_reasoning(self):
         engine = ScriptedEngine(think_len=50)
-        toks, _ = generate(engine, budget=10, max_tokens=12)
+        toks, done = generate(engine, budget=10, max_tokens=12)
         self.assertEqual((len(engine.requests), len(toks), toks[-1]), (1, 12, 100))
+        self.assertEqual(done["reasoning_tokens"], 11)
 
     def test_client_gone_on_a_keepalive(self):
         engine = ScriptedEngine(think_len=5, keepalives=2)
@@ -187,7 +195,7 @@ class LimitsHttpTest(unittest.TestCase):
                 engine = ScriptedEngine(think_len=50)
                 status, payload = self.post(engine, **source)
                 self.assertEqual(status, 200)
-                self.assertEqual(len(engine.requests), 2)
+                self.assertEqual([r["thinking_budget"] for r in engine.requests], [4])
                 reply = json.loads(payload)
                 self.assertEqual(reply["choices"][0]["message"]["content"], "42")
                 self.assertEqual(reply["usage"]["completion_tokens_details"]["reasoning_tokens"], 4)
