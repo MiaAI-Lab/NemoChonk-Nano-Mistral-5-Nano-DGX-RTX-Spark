@@ -55,6 +55,8 @@ TRUNK_QUANT="${TRUNK_QUANT:-mxfp8}"      # bf16 | mxfp8 (recommended) | mxfp4 (m
 LM_HEAD_QUANT="${LM_HEAD_QUANT:-mxfp8}"  # bf16 | mxfp8
 MAX_SEQ_LEN="${MAX_SEQ_LEN:-524288}"     # 512k context per slot (shared dynamic Paged FP8 KV+Idx pool)
 MAX_SLOTS="${MAX_SLOTS:-8}"              # Concurrent sequence slots (continuous batching, R<=32)
+# Optional shared HTTP fallback. Export scripts/local.sh values for non-systemd workers too.
+export NC_MAX_OUTPUT_TOKENS
 HTTP_WORKERS="${HTTP_WORKERS:-4}"        # Multiprocess SO_REUSEPORT HTTP/tokenizer workers
 MTP_STEPS="${MTP_STEPS:-3}"              # MTP speculative draft steps
 SKIP_PCA="${SKIP_PCA:-0}"
