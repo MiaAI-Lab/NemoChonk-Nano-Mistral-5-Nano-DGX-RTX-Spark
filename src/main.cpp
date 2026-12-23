@@ -472,6 +472,21 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 }
 
                 nc::ConcurrentRequest creq;
+                const bool forced = req.find("\"tool_header_ids\"") != std::string::npos;
+                if (forced) {
+                    bool valid = false;
+                    try {
+                        valid = creq.tool_header.init(extract_json_int_array(req, "tool_header_ids"),
+                                                      engine.weights().cfg.vocab_size);
+                    } catch (const std::exception&) {
+                        valid = false;
+                    }
+                    if (!valid) {
+                        send_all(cli, "{\"error\":\"invalid tool_header_ids\"}\n");
+                        close(cli);
+                        return;
+                    }
+                }
                 creq.prompt_ids     = extract_json_int_array(req, "prompt_ids");
                 creq.prediction_ids = extract_json_int_array(req, "prediction_ids");
                 creq.images         = extract_json_images(req, shm_ring);
@@ -490,9 +505,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         int n = std::snprintf(tmp, sizeof(tmp), "{\"token\":%d}\n", tok);
                         return async_writer.enqueue(conn, tmp, static_cast<size_t>(n), false);
                     };
-                    creq.on_done = [&async_writer, conn](const nc::GenerationStats& stats) {
+                    creq.on_done = [&async_writer, conn, forced](const nc::GenerationStats& stats) {
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
+                             << (forced ? ",\"tool_header\":true" : "")
                              << ",\"cached_tokens\":" << stats.cached_tokens
                              << ",\"generated_tokens\":" << stats.generated_tokens
                              << ",\"prefill_ms\":" << stats.prefill_ms
@@ -512,9 +528,10 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                         std::string msg = "{\"token\":" + std::to_string(tok) + "}\n";
                         return send_all(cli, msg);
                     };
-                    creq.on_done = [cli](const nc::GenerationStats& stats) {
+                    creq.on_done = [cli, forced](const nc::GenerationStats& stats) {
                         std::ostringstream done;
                         done << "{\"done\":true,\"prompt_tokens\":" << stats.prompt_tokens
+                             << (forced ? ",\"tool_header\":true" : "")
                              << ",\"cached_tokens\":" << stats.cached_tokens
                              << ",\"generated_tokens\":" << stats.generated_tokens
                              << ",\"prefill_ms\":" << stats.prefill_ms

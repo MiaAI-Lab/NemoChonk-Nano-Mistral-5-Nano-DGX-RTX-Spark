@@ -14,6 +14,8 @@ import io
 import json
 import os
 import re
+import uuid
+from dataclasses import dataclass
 from typing import Any
 from urllib.request import Request, urlopen
 
@@ -318,6 +320,50 @@ class TekkenTokenizer:
                 ids.append(self.eos_id)
         return ids, images_out
 
+    def forced_tool(self, choice: Any, tools: Any) -> ForcedTool | None:
+        """Build allowed v15 token paths for a mandatory function call."""
+        if choice in (None, "auto"):
+            return None
+        if choice != "required" and not (
+            isinstance(choice, dict) and choice.get("type") == "function"
+            and isinstance(choice.get("function"), dict)
+            and isinstance(choice["function"].get("name"), str)
+        ):
+            raise ValueError('Use "auto", "required" or a named function for tool_choice.')
+
+        if not isinstance(tools, list) or not 1 <= len(tools) <= 128:
+            raise ValueError("Forced tool_choice requires between 1 and 128 tools.")
+        names: list[str] = []
+        for tool in tools:
+            if not isinstance(tool, dict) or tool.get("type") != "function":
+                raise ValueError("Forced tool_choice supports only function tools.")
+            fn = tool.get("function")
+            name = fn.get("name") if isinstance(fn, dict) else None
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name in names:
+                raise ValueError("Forced tool_choice requires valid, unique function names.")
+            if fn.get("strict"):
+                raise ValueError("Forced tool_choice does not support strict function schemas.")
+            names.append(name)
+        if choice != "required":
+            selected = choice["function"]["name"]
+            if selected not in names:
+                raise ValueError("The function named in tool_choice must be declared in tools.")
+            names = [selected]
+
+        # The fallback omits the tool definitions. Encoding the markers as
+        # ordinary text also produces different IDs from the v15 protocol.
+        if self._mc_tok is None:
+            raise ValueError("Forced tool_choice requires the official Tekken v15 tokenizer.")
+        try:
+            special = self._mc_tok.instruct_tokenizer.tokenizer.get_special_token
+            start, args = special("[TOOL_CALLS]"), special("[ARGS]")
+        except (ValueError, KeyError, AttributeError) as exc:
+            raise ValueError("Tokenizer lacks the required Tekken v15 tool markers.") from exc
+        paths = {tuple(self.encode_text(name)): name for name in names}
+        if len(paths) != len(names) or any(not 1 <= len(path) <= 64 for path in paths):
+            raise ValueError("Function names must encode to distinct paths of 1 to 64 tokens.")
+        return ForcedTool(paths, start, args)
+
     def encode_text(self, text: str) -> list[int]:
         if self._mc_tok is not None:
             return list(self._mc_tok.instruct_tokenizer.tokenizer.encode(text, bos=False, eos=False))
@@ -363,6 +409,53 @@ class TekkenTokenizer:
             elif tid in self.id_to_bytes:
                 chunks.append(self.id_to_bytes[tid])
         return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _unique_arguments(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Ambiguous duplicate tool argument")
+    return obj
+
+
+@dataclass
+class ForcedTool:
+    paths: dict[tuple[int, ...], str]
+    start_id: int
+    args_id: int
+
+    def wire_ids(self) -> list[int]:
+        """The engine IPC parser reads flat integer arrays. Separate paths with -1."""
+        ids: list[int] = []
+        for path in self.paths:
+            if ids:
+                ids.append(-1)
+            ids.extend((self.start_id, *path, self.args_id))
+        return ids
+
+    def parse(self, tokenizer: TekkenTokenizer, tokens: list[int]) -> dict[str, Any]:
+        """Validate the engine output before exposing any executable call."""
+        # The engine emits the stop token. A done event alone can also mean
+        # the token limit was reached. A second tool marker ends the first call.
+        if len(tokens) < 5 or tokens[0] != self.start_id or tokens[-1] not in (tokenizer.eos_id, self.start_id):
+            raise ValueError("Missing tool call boundary")
+        sep = tokens.index(self.args_id)
+        name = self.paths.get(tuple(tokens[1:sep]))
+        if name is None:
+            raise ValueError("Unexpected function")
+        tokens = tokens[sep + 1:-1]
+        if self.start_id in tokens or self.args_id in tokens or tokenizer.eos_id in tokens:
+            raise ValueError("Unexpected control token in arguments")
+        arguments = tokenizer.decode_ids(tokens, skip_special=False).strip()
+        obj = json.loads(arguments, object_pairs_hook=_unique_arguments)
+        if not isinstance(obj, dict):
+            raise ValueError("Expected a JSON object")
+        json.dumps(obj, allow_nan=False)  # Reject NaN and infinities accepted by json.loads.
+        return {
+            "id": uuid.uuid4().hex[:9],
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }
 
 
 def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str, Any]]]:
