@@ -248,6 +248,12 @@ class TekkenTokenizer:
 
         mc_msgs = []
         paired = pair_tool_results(messages)
+        # Assistant turns after the conversation's last user turn keep their reasoning (reasoning_content or reasoning),
+        # as Anthropic keeps thinking within a tool loop and drops it across user turns. A user message right after
+        # tool results belongs to that loop (clients add text such as reminders beside their results). Without this a
+        # model that always thinks lost its reasoning after every tool call and started its analysis over
+        turn_start = max((i for i, x in enumerate(paired)
+                          if x.get("role") == "user" and not (i and paired[i - 1].get("role") == "tool")), default=-1)
         for mi, m in enumerate(paired):
             role = m.get("role", "user")
             content = m.get("content", "")
@@ -298,6 +304,10 @@ class TekkenTokenizer:
                         content = parts + [TextChunk(text=text)] if closed and text else parts
                     mc_msgs.append(AssistantMessage(content=content, prefix=True))
                     continue
+                reasoning = m.get("reasoning_content") or m.get("reasoning")
+                if mi > turn_start and isinstance(reasoning, str) and reasoning.strip():
+                    parts = [ThinkChunk(thinking=reasoning, closed=True)]
+                    content = parts + [TextChunk(text=str(content))] if str(content).strip() else parts
                 mc_msgs.append(AssistantMessage(content=content, tool_calls=mc_tcs))
             elif role == "tool":
                 if isinstance(content, list):

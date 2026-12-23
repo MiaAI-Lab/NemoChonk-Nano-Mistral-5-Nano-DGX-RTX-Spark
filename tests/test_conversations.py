@@ -381,6 +381,26 @@ class ConversationsTest(unittest.TestCase):
                 self.assertEqual((len(calls), finish), (want, "tool_calls"), f"stream={stream} flag={flag}")
                 self.assertIn("Athens", calls[0])
 
+    def test_a_tool_loop_keeps_its_reasoning(self):
+        result = {"role": "tool", "tool_call_id": "call_abc", "content": "sun"}
+        for key in ("reasoning_content", "reasoning"):
+            called = {**CALLED, key: "CODEWORD-PELICAN"}
+            for tail in ([result], [result, {"role": "user", "content": "<system-reminder>be brief</system-reminder>"}]):
+                status, payload, _ = self.post(self.ok, messages=[USER, called, *tail], tools=[WEATHER])
+                self.assertEqual(status, 200, payload[:200])
+                self.assertIn("[THINK]CODEWORD-PELICAN[/THINK][TOOL_CALLS]get_weather", self.prompt(), f"{key} {len(tail)}")
+
+    def test_reasoning_before_the_last_user_turn_is_dropped(self):
+        old = {"role": "assistant", "content": "It is sunny.", "reasoning_content": "OLD-THOUGHT"}
+        new = {**CALLED, "reasoning_content": "NEW-THOUGHT"}
+        messages = [USER, old, {"role": "user", "content": "And tomorrow?"}, new,
+                    {"role": "tool", "tool_call_id": "call_abc", "content": "rain"}]
+        status, payload, _ = self.post(self.ok, messages=messages, tools=[WEATHER])
+        self.assertEqual(status, 200, payload[:200])
+        self.assertNotIn("OLD-THOUGHT", self.prompt())
+        self.assertIn("It is sunny.", self.prompt())
+        self.assertIn("[THINK]NEW-THOUGHT[/THINK]", self.prompt())
+
 
 class UnknownPathTest(unittest.TestCase):
     def test_post_to_an_unknown_path_is_404_without_reading_the_body(self):
