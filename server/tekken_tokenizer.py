@@ -385,8 +385,8 @@ class TekkenTokenizer:
 
     def forced_tool(self, choice: Any, tools: Any) -> ForcedTool | None:
         """Build allowed v15 token paths for a mandatory function call."""
-        if choice in (None, "auto"):
-            return None
+        if choice in (None, "auto", "none"):
+            return None  # "none" keeps the tools in the prompt and stops the reply at [TOOL_CALLS] (http_server.py)
         if choice != "required" and not (
             isinstance(choice, dict) and choice.get("type") == "function"
             and isinstance(choice.get("function"), dict)

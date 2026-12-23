@@ -728,6 +728,12 @@ def make_handler(
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
+                # tool_choice "none": the tools stay in the prompt, since Tekken puts them right after the system
+                # prompt and dropping them would re-prefill the whole history, and a call ends the reply. The engine
+                # stops on the token inside the reasoning too, so such a reply keeps only its reasoning
+                no_call = tokenizer.special_id("[TOOL_CALLS]") if body.get("tool_choice") == "none" else None
+                if no_call is not None:
+                    req["stop_ids"].append(no_call)
                 if img_descs:
                     req["images"] = img_descs
                 pred_text = _extract_prediction_text(body.get("prediction"))
@@ -789,7 +795,7 @@ def make_handler(
                             continue
                         if "token" in ev:
                             tok = int(ev["token"])
-                            if tok == tokenizer.eos_id:
+                            if tok == tokenizer.eos_id or tok == no_call:
                                 saw_eos = True
                                 continue
                             if utf8_pending:
@@ -917,6 +923,9 @@ def make_handler(
                 for ev in _generate(client, req, think_ids, budget, gone=self._client_gone):
                     if "token" in ev:
                         tok = int(ev["token"])
+                        if tok == no_call:
+                            saw_eos = True
+                            continue
                         if tok == tokenizer.eos_id:
                             saw_eos = True
                         if forced or tok != tokenizer.eos_id:

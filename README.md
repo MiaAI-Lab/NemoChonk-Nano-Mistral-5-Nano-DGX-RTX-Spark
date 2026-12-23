@@ -250,8 +250,9 @@ The engine masks the next token through the function name and argument marker.
 The header counts toward the completion budget and starts immediately, skipping
 free-form reasoning. Speculative decoding resumes for arguments. The server
 checks that arguments form a complete JSON object. Validate them against the
-function schema before execution. Strict function schemas in forced mode,
-`tool_choice: "none"` and JSON response formats return HTTP 400.
+function schema before execution. Strict function schemas in forced mode
+and JSON response formats return HTTP 400. `tool_choice: "none"` keeps the
+tools in the prompt and ends the reply at a call.
 
 Forced streams wait for the full call before emitting the tool delta, finish
 event with usage and `[DONE]`. Invalid or truncated calls return HTTP 502

@@ -187,7 +187,7 @@ class ChatOptionsTest(unittest.TestCase):
             self.assertEqual(status, 502)
 
     def test_other_unsupported_tool_choices(self):
-        for choice in ("none", "invalid", {}, [], False):
+        for choice in ("invalid", {}, [], False):
             self.assert_rejected("tool_choice", choice)
 
     def test_unsupported_response_formats(self):
