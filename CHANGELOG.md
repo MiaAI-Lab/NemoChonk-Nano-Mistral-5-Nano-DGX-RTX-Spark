@@ -27,6 +27,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - **`tool_choice: "none"` answered 400**: OpenAI accepts it, and agent clients send it. The tools stay in the prompt, since Tekken places them after the system prompt and dropping them would re-prefill the whole history, and a `[TOOL_CALLS]` token ends the reply with `finish_reason` `"stop"`.
 - **A POST to an unknown path answered 400** (`invalid JSON`) when its body was empty, because the body was parsed before the path was checked. It now gets 404 before the body is read.
 - **Request fields**: `temperature`, `top_p` or `min_p` sent as `null` answered 500 and now take their defaults. `parallel_tool_calls: false` was ignored; the reply now keeps its first call. Unseeded requests drew their seed from the millisecond clock, and `/v1/completions` used 42, so identical unseeded requests could repeat a sample; they now get a random seed.
+- **A request could hang forever when the engine reused a socket fd** (`src/main.cpp`): the IPC writer closed a finished connection before it erased the fd from its map. A request accepted on the same fd number in between lost its entry, so its tokens were never sent, and the fd's hang-up event spun the IO thread. The writer now erases first, only while the entry is still that connection, and skips an event that belongs to the closed connection.
 
 ## v1.03 — 2026-12-23
 

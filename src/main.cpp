@@ -251,6 +251,13 @@ private:
     }
 
     void close_conn(int fd, std::shared_ptr<Conn>& c) {
+        {
+            // Erase before close(): from then on accept() can give this fd number to a new connection, and an erase
+            // after it would remove the new connection's entry, leaving its tokens unflushed and the request hung
+            std::lock_guard<std::mutex> lk(map_mu_);
+            auto it = conns_.find(fd);
+            if (it != conns_.end() && it->second == c) conns_.erase(it);
+        }
         if (c) {
             c->dead.store(true, std::memory_order_release);
             if (c->registered) {
@@ -262,8 +269,6 @@ private:
                 c->fd = -1;
             }
         }
-        std::lock_guard<std::mutex> lk(map_mu_);
-        conns_.erase(fd);
     }
 
     void flush_conn(int fd, std::shared_ptr<Conn>& c) {
@@ -361,7 +366,8 @@ private:
                     auto it = conns_.find(fd);
                     if (it != conns_.end()) c = it->second;
                 }
-                if (!c) continue;
+                // An unregistered entry is a new connection on a reused fd number, and the event is the closed one's
+                if (!c || !c->registered) continue;
                 if (evf & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
                     close_conn(fd, c);
                 } else if (evf & EPOLLOUT) {
