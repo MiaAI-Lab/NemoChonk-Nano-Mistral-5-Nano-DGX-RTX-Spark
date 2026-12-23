@@ -288,10 +288,14 @@ class TekkenTokenizer:
 
         req_kwargs: dict[str, Any] = {"messages": mc_msgs}
         if tools:
-            # OpenAI makes `parameters` optional, mistral_common requires it
+            # OpenAI makes `parameters` optional, mistral_common requires it. mistral_common also refuses fields it
+            # does not define, which OpenAI ignores: BFCL sends each function's `response` schema
             no_args = {"type": "object", "properties": {}}
+            fn_keys = ("name", "description", "parameters", "strict")
             req_kwargs["tools"] = [
-                {**t, "function": {**t["function"], "parameters": t["function"].get("parameters") or no_args}}
+                {"type": t.get("type", "function"),
+                 "function": {**{k: v for k, v in t["function"].items() if k in fn_keys},
+                              "parameters": t["function"].get("parameters") or no_args}}
                 if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
                 for t in tools
             ]
