@@ -22,10 +22,12 @@ MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID}
 
 
 class ChatOptionsTest(unittest.TestCase):
-    def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, **options):
+    def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False,
+             path="/v1/chat/completions", default_limit=None, **options):
         self.engine = Mock()
         # Use the real forced-tool logic without loading the model vocabulary.
         self.tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
+        self.tokenizer.bos_id = 1
         self.tokenizer.eos_id = EOS
         self.tokenizer.encode_chat = Mock(return_value=([42], []))
         self.tokenizer._mc_tok = None if fallback else Mock()
@@ -33,25 +35,26 @@ class ChatOptionsTest(unittest.TestCase):
             native = self.tokenizer._mc_tok.instruct_tokenizer.tokenizer
             native.get_special_token.side_effect = MARKERS.__getitem__
             native.encode.side_effect = lambda text, **kw: list(text.encode())
-        # Integers are control IDs. Strings represent ordinary decoded tokens.
-        vocab = {i: piece for i, piece in enumerate(pieces) if isinstance(piece, str)}
+        # Use synthetic text IDs above the control IDs, including the engine stop ID 2.
+        vocab = {i: piece for i, piece in enumerate(pieces, start=1000) if isinstance(piece, str)}
         vocab.update({v: k for k, v in MARKERS.items()})
         self.tokenizer.decode_ids = lambda ids, **kw: "".join(vocab[i] for i in ids)
-        events = [{"token": i if isinstance(piece, str) else piece} for i, piece in enumerate(pieces)]
+        events = [{"token": i if isinstance(piece, str) else piece} for i, piece in enumerate(pieces, start=1000)]
         if done:
             events.append({"done": True, "tool_header": confirmed, "generated_tokens": len(pieces), "cached_tokens": 7})
         self.engine.stream_tokens.return_value = events
         messages = [{"role": "user", "content": "Hello"}]
-        body = json.dumps({"model": "test", "messages": messages, **options}).encode()
+        inputs = {"messages": messages} if path == "/v1/chat/completions" else {"prompt": "Hello"}
+        body = json.dumps({"model": "test", **inputs, **options}).encode()
         request = (
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-            b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
+            b"POST %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+            b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (path.encode(), len(body))
         )
         sock = Mock()
         sock.makefile.return_value = io.BytesIO(request + body)
         reply = io.BytesIO()
         sock.sendall.side_effect = reply.write
-        handler = make_handler(self.engine, self.tokenizer, "test")
+        handler = make_handler(self.engine, self.tokenizer, "test", max_output_tokens=default_limit)
         env = {"API_KEY": "", "NC_API_KEY": "", "NC_MAX_BODY_BYTES": "65536"}
         with patch.dict(os.environ, env), patch.object(handler, "log_message"):
             handler(sock, ("127.0.0.1", 1), None)
@@ -72,6 +75,85 @@ class ChatOptionsTest(unittest.TestCase):
                 self.assertTrue(error["message"])
                 self.tokenizer.encode_chat.assert_not_called()
                 self.engine.stream_tokens.assert_not_called()
+
+    def completion(self, pieces, **options):
+        status, mime, payload = self.post(pieces, **options)
+        self.assertEqual(status, 200)
+        if options.get("stream"):
+            self.assertEqual(mime, "text/event-stream")
+            events = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+            self.assertEqual(events.pop(), b"[DONE]")
+            chunks = [json.loads(event) for event in events]
+            for chunk in chunks[:-1]:
+                self.assertIsNone(chunk["choices"][0]["finish_reason"])
+            result = chunks[-1]
+        else:
+            self.assertEqual(mime, "application/json")
+            result = json.loads(payload)
+        self.assertEqual(result["usage"]["completion_tokens"], len(pieces))
+        return result["choices"][0]["finish_reason"]
+
+    def test_output_limit_precedence(self):
+        for path, fallback in (("/v1/chat/completions", 2048), ("/v1/completions", 256)):
+            for expected, options in (
+                (fallback, {}), (8192, {"default_limit": 8192}),
+                (8192, {"default_limit": 8192, "max_tokens": None}),
+                (17, {"default_limit": 10, "max_tokens": 17}),
+            ):
+                with self.subTest(path=path, options=options):
+                    self.assertEqual(self.completion(("ok", EOS), path=path, **options), "stop")
+                    self.assertEqual(self.engine.stream_tokens.call_args.args[0]["max_tokens"], expected)
+        for value, expected in ((None, 12), (9, 9)):
+            self.completion(("ok", EOS), default_limit=15, max_tokens=value, max_completion_tokens=12)
+            self.assertEqual(self.engine.stream_tokens.call_args.args[0]["max_tokens"], expected)
+
+    def test_output_limit_boundary(self):
+        for options in ({"stream": False}, {"stream": True}, {"path": "/v1/completions"}):
+            with self.subTest(options=options):
+                self.assertEqual(self.completion(("a",), max_tokens=1, **options), "length")
+                self.assertEqual(self.completion(("a", "b"), default_limit=2, **options), "length")
+                self.assertEqual(self.completion(("a", EOS), max_tokens=2, **options), "stop")
+                self.assertEqual(self.completion(("a", EOS), max_tokens=3, **options), "stop")
+        for stream in (False, True):
+            self.assertEqual(self.completion(("[THINK]", "a"), stream=stream, max_completion_tokens=2), "length")
+
+    def test_output_limit_during_tool_calls(self):
+        auto = ("[TOOL_CALLS]", "lookup", "[ARGS]", '{"id":')
+        forced = (START, *b"lookup", ARGS, "{}")
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.assertEqual(self.completion(auto, tools=TOOLS, stream=stream, max_tokens=len(auto)), "length")
+                complete = (*auto, "42}", EOS)
+                self.assertEqual(self.completion(complete, tools=TOOLS, stream=stream,
+                                                 max_tokens=len(complete)), "tool_calls")
+                for end in (EOS, START):
+                    self.assertEqual(self.completion((*forced, end), tools=TOOLS, tool_choice=NAMED,
+                                                     stream=stream, max_tokens=len(forced) + 1), "tool_calls")
+                status, mime, payload = self.post(forced, tools=TOOLS, tool_choice=NAMED,
+                                                  stream=stream, max_tokens=len(forced))
+                self.assertEqual((status, mime), (502, "application/json"))
+                self.assertNotIn(b"tool_calls", payload)
+
+    def test_invalid_limits_before_generation(self):
+        for path, param in (("/v1/chat/completions", "max_tokens"), ("/v1/chat/completions", "max_completion_tokens"),
+                            ("/v1/completions", "max_tokens")):
+            for value in (0, -1, True, 1.5, "oops", [], 2**31):
+                with self.subTest(path=path, param=param, value=value):
+                    status, mime, payload = self.post(path=path, stream=True, **{param: value})
+                    self.assertEqual((status, mime), (400, "application/json"))
+                    self.assertEqual(json.loads(payload)["error"]["param"], param)
+                    self.engine.stream_tokens.assert_not_called()
+
+    def test_output_limit_configuration(self):
+        base = ["--socket", "/tmp/test.sock", "--model-dir", "/tmp/model"]
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(_parse_args(base).max_output_tokens)
+            os.environ["NC_MAX_OUTPUT_TOKENS"] = "8192"
+            self.assertEqual(_parse_args(base).max_output_tokens, 8192)
+            self.assertEqual(_parse_args([*base, "--max-output-tokens", "17"]).max_output_tokens, 17)
+            os.environ["NC_MAX_OUTPUT_TOKENS"] = "0"
+            with patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit):
+                _parse_args(base)
 
     def test_invalid_forced_requests(self):
         for tools in (None, [], {}, [None], TOOLS * 2, [{"type": "custom"}], [{"type": "function"}],
