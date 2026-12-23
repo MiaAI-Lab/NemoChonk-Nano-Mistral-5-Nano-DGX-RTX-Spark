@@ -411,11 +411,31 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _output_tokens(value: str | int) -> int:
+    # The engine reads max_tokens into a signed C++ int.
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or not 1 <= value <= 2**31 - 1:
+        raise ValueError("expected an integer from 1 to 2147483647")
+    return value
+
+
+def _finish_reason(req: dict[str, Any], stats: dict[str, Any], last_token: int | None,
+                   tool_calls: bool = False) -> str:
+    # ActiveSession emits and counts the stop token before checking the budget.
+    # Its built-in stop ID (2) and request stop IDs win on an exact tie.
+    if (stats.get("generated_tokens", 0) >= req["max_tokens"]
+            and last_token != 2 and last_token not in req["stop_ids"]):
+        return "length"
+    return "tool_calls" if tool_calls else "stop"
+
+
 def make_handler(
     client: EngineClient,
     tokenizer: TekkenTokenizer,
     model_name: str,
     shm_ring: ShmImageRingClient | None = None,
+    max_output_tokens: int | None = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -546,14 +566,31 @@ def make_handler(
                 self._send_json(400, {"error": "JSON body must be an object"})
                 return
 
-            if path == "/v1/chat/completions":
-                self._handle_chat(body)
-            elif path == "/v1/completions":
-                self._handle_completion(body)
-            else:
+            chat = path == "/v1/chat/completions"
+            if not chat and path != "/v1/completions":
                 self._send_json(404, {"error": "not found"})
+                return
 
-        def _handle_chat(self, body: dict[str, Any]) -> None:
+            param = "max_tokens"
+            if chat and body.get(param) is None:
+                param = "max_completion_tokens"
+            limit = max_output_tokens or (2048 if chat else 256)
+            if body.get(param) is not None:
+                try:
+                    limit = _output_tokens(body[param])
+                except ValueError as exc:
+                    self._send_json(400, {"error": {
+                        "message": f"Invalid {param}: {exc}", "type": "invalid_request_error",
+                        "param": param, "code": "invalid_value",
+                    }})
+                    return
+
+            if chat:
+                self._handle_chat(body, limit)
+            else:
+                self._handle_completion(body, limit)
+
+        def _handle_chat(self, body: dict[str, Any], limit: int) -> None:
             constraint_err = _validate_chat_constraints(body)
             forced = None
             if constraint_err is None:
@@ -603,15 +640,12 @@ def make_handler(
                             tmp_img_paths.append(fpath)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
-                max_toks = body.get("max_tokens")
-                if max_toks is None:
-                    max_toks = body.get("max_completion_tokens", 2048)
                 req: dict[str, Any] = {
                     "prompt_ids": prompt_ids,
                     "temperature": float(body.get("temperature", 1.0)),
                     "top_p": float(body.get("top_p", 1.0)),
                     "min_p": float(body.get("min_p", 0.005)),
-                    "max_tokens": int(max_toks),
+                    "max_tokens": limit,
                     "seed": int(body.get("seed", int(time.time() * 1000) & 0xFFFFFFFF)),
                     "stop_ids": [tokenizer.eos_id],
                 }
@@ -627,6 +661,7 @@ def make_handler(
                 req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
 
+                last_token = None
                 # Buffer forced calls until validated, including for SSE clients.
                 # Once headers have been sent we can't return a clean HTTP error.
                 if body.get("stream", False) and not forced:
@@ -675,19 +710,19 @@ def make_handler(
                                 break
                             continue
                         if "token" in ev:
-                            tok = int(ev["token"])
-                            if tok == tokenizer.eos_id:
+                            last_token = int(ev["token"])
+                            if last_token == tokenizer.eos_id:
                                 continue
                             if utf8_pending:
-                                utf8_pending.append(tok)
+                                utf8_pending.append(last_token)
                                 piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
                                 if "\ufffd" in piece and len(utf8_pending) < 4:
                                     continue
                                 utf8_pending.clear()
                             else:
-                                piece = tokenizer.decode_ids([tok], skip_special=False)
+                                piece = tokenizer.decode_ids([last_token], skip_special=False)
                                 if "\ufffd" in piece:
-                                    utf8_pending.append(tok)
+                                    utf8_pending.append(last_token)
                                     continue
                             if piece == "[THINK]":
                                 in_think = True
@@ -748,13 +783,10 @@ def make_handler(
                                             "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                                         }
                                         sse_buf += f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8")
-                            finish_reason = "stop"
                             if tc_streamer.active:
                                 final_tc_deltas, leftover_content = tc_streamer.finish()
                                 _emit_tc_deltas(final_tc_deltas)
-                                if tc_streamer.emitted_any:
-                                    finish_reason = "tool_calls"
-                                elif leftover_content:
+                                if not tc_streamer.emitted_any and leftover_content:
                                     fb_chunk = {
                                         "id": req_id,
                                         "object": "chat.completion.chunk",
@@ -774,6 +806,7 @@ def make_handler(
                             p_toks = ev.get("prompt_tokens", len(prompt_ids))
                             c_toks = ev.get("cached_tokens", 0)
                             g_toks = ev.get("generated_tokens", 0)
+                            finish_reason = _finish_reason(req, ev, last_token, tc_streamer.emitted_any)
                             end_chunk = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -797,9 +830,9 @@ def make_handler(
                 stats: dict[str, Any] = {}
                 for ev in client.stream_tokens(req):
                     if "token" in ev:
-                        tok = int(ev["token"])
-                        if forced or tok != tokenizer.eos_id:
-                            gen_ids.append(tok)
+                        last_token = int(ev["token"])
+                        if forced or last_token != tokenizer.eos_id:
+                            gen_ids.append(last_token)
                     elif ev.get("done"):
                         stats = ev
 
@@ -855,7 +888,7 @@ def make_handler(
                             {
                                 "index": 0,
                                 "message": msg,
-                                "finish_reason": "tool_calls" if tool_calls else "stop",
+                                "finish_reason": _finish_reason(req, stats, last_token, bool(tool_calls)),
                             }
                         ],
                         "usage": usage,
@@ -886,7 +919,7 @@ def make_handler(
                     except OSError:
                         pass
 
-        def _handle_completion(self, body: dict[str, Any]) -> None:
+        def _handle_completion(self, body: dict[str, Any], limit: int) -> None:
             try:
                 prompt = body.get("prompt", "")
                 if not isinstance(prompt, str):
@@ -898,20 +931,22 @@ def make_handler(
                     "temperature": float(body.get("temperature", 1.0)),
                     "top_p": float(body.get("top_p", 1.0)),
                     "min_p": float(body.get("min_p", 0.005)),
-                    "max_tokens": int(body.get("max_tokens", 256)),
+                    "max_tokens": limit,
                     "seed": int(body.get("seed", 42)),
                     "stop_ids": [tokenizer.eos_id],
                 }
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
+                last_token = None
                 for ev in client.stream_tokens(req):
                     if "token" in ev:
-                        tok = int(ev["token"])
-                        if tok != tokenizer.eos_id:
-                            gen_ids.append(tok)
+                        last_token = int(ev["token"])
+                        if last_token != tokenizer.eos_id:
+                            gen_ids.append(last_token)
                     elif ev.get("done"):
                         stats = ev
                 text = tokenizer.decode_ids(gen_ids, skip_special=True)
+                reason = _finish_reason(req, stats, last_token)
                 self._send_json(
                     200,
                     {
@@ -919,7 +954,7 @@ def make_handler(
                         "object": "text_completion",
                         "created": int(time.time()),
                         "model": model_name,
-                        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "text": text, "finish_reason": reason}],
                         "usage": {
                             "prompt_tokens": stats.get("prompt_tokens", len(prompt_ids)),
                             "completion_tokens": stats.get("generated_tokens", len(gen_ids)),
@@ -947,6 +982,8 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
         "--workers", "1",
         "--reuse-port",
     ]
+    if args.max_output_tokens is not None:
+        base_cmd.extend(["--max-output-tokens", str(args.max_output_tokens)])
     procs: list[subprocess.Popen] = []
     stopping = False
 
@@ -1016,6 +1053,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("MODEL_NAME", "NemoChonk-Nano"),
         help="Exposed OpenAI model ID (alias: --served-model-name; default: $MODEL_NAME or NemoChonk-Nano)",
     )
+    ap.add_argument(
+        "--max-output-tokens", type=_output_tokens, default=os.environ.get("NC_MAX_OUTPUT_TOKENS") or None,
+        help="Default output tokens when omitted (NC_MAX_OUTPUT_TOKENS, otherwise 2048 chat / 256 text)",
+    )
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8888)
     ap.add_argument("--workers", type=int, default=int(os.environ.get("HTTP_WORKERS", "4")))
@@ -1036,7 +1077,7 @@ def main() -> None:
     wid = os.environ.get("NC_HTTP_WORKER_ID", "0")
     server = ReusePortThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(client, tok, args.model_name, shm_ring),
+        make_handler(client, tok, args.model_name, shm_ring, max_output_tokens=args.max_output_tokens),
         reuse_port=args.reuse_port,
     )
     print(
