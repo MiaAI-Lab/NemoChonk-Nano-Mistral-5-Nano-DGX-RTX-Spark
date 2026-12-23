@@ -66,7 +66,7 @@ Default via `./start.sh` on DGX Spark: **Track B prefill** (MXFP8 cuBLASLt dense
 | **Track A Prefill (strict, opt-out)** | **`3,430 – 3,500 tok/s`** | Engine default; launcher opt-out: `NC_DENSE_PREFILL_MX8=0 NC_MOE_PREFILL_QMMA=0`; `256K` Needle **PASS** (`73.66s` TTFT) |
 | **Dense Causal MQA (`T=2048`, 8L)** | **`10.05 ms` (`1.50×`)** | `BQ=4` + `L2::256B` + `exp2f` (vs `15.08 ms` legacy) |
 | **Decode MQA Split-K (`B=16..32`)** | **`0.0767 ms/layer` (`-8.4%`)** | `L2::256B` + `exp2f` (vs `0.0837 ms`) |
-| **Measured Restart (`ctx=524288`, `slots=8`)** | **`17m 10s`** (`1,030s`) | `86.79 GiB` resident GPU mem with strict Track A; `81.00 GiB` with Track B prefill (`5.95 GiB` BF16 shadows drop to `0.02 GiB`; `55.18 GiB` weights, `23.20 GiB` paged FP8 KV+Idx pool / `4,194,304` tok) |
+| **Measured Restart (`ctx=524288`, `slots=8`)** | **`17m 10s`** (`1,030s`) on RTX Spark N1X; **`~79–83s`** reported on DGX Spark GB10 (`NC_KV_POOL_PAGES=8192`) | `86.79 GiB` resident GPU mem with strict Track A; `81.00 GiB` with Track B prefill (`5.95 GiB` BF16 shadows drop to `0.02 GiB`; `55.18 GiB` weights, `23.20 GiB` paged FP8 KV+Idx pool / `4,194,304` tok) |
 
 ### sparkDash live benchmarks (`ctx=524288`, `slots=8`)
 
@@ -199,6 +199,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | Env Flag | Default | Purpose |
 |---|---|---|
 | `GDP_QUANT` / `TRUNK_QUANT` / `LM_HEAD_QUANT` | `mxfp8` | `bf16` \| `mxfp8` \| `mxfp4` (`GDP_QUANT=mxfp4`: MXFP4 decode + MXFP8 prefill; opt-in `int4_g32` trunk for max decode) |
+| `MODEL_NAME` | `NemoChonk-Nano` | Exposed model ID in `/v1/models`, responses, and `/metrics` (CLI: `--model-name` or vLLM-style `--served-model-name`) |
 | `MAX_SEQ_LEN` / `MAX_SLOTS` | `524288` / `8` | Max context length & concurrent slots (override in `scripts/local.sh` or `.env`) |
 | `HOST` / `PORT` | `0.0.0.0` / `8888` | HTTP bind host & port (keyless by default) |
 | `API_KEY` | *(unset)* | Optional opt-in Bearer token for `/v1/*` endpoints (keyless when unset) |
@@ -209,6 +210,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `NC_DSA_DENSE_BQ4` | `1` | Dense causal `BQ=4` Flash-MQA prefill (`exp2f`, `L2::256B`) |
 | `NC_DENSE_PREFILL_MX8` | `15` via `start.sh` on DGX Spark; engine default `0` | Track B dense prefill mask (bits: `1` FFN, `2` SMQA, `4` GDP `wo`, `8` GDP `wqkv_gate`); `0` = strict Track A |
 | `NC_MOE_PREFILL_QMMA` | `1` via `start.sh` on DGX Spark; engine default `0` | Track B QMMA.SF (`E4M3 × E2M1`) MoE prefill; `0` = BF16 TC |
+| `NC_DRAFT_TEMP_SCALE` | `0.92` | MTP draft sampling temperature scale (exact target distribution preserved; `0.80` reported +7–10% `C=1` decode on DGX Spark GB10 in #10) |
 | `NC_STREAM_PRIO` | `1` | High-priority main stream / low-priority MoE stream |
 | `NC_PARTIAL_SPEC_MAX_B` | `28` | Max concurrency for partial speculative drafting (`R <= 32`) |
 

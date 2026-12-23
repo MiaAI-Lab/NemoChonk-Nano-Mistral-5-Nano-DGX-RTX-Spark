@@ -42,6 +42,7 @@ fi
 HTTP_ARGS=(
   --socket "${SOCK_PATH}"
   --model-dir "${MODEL_DIR}"
+  --model-name "${MODEL_NAME}"
   --host "${HOST}"
   --port "${PORT}"
   --workers "${HTTP_WORKERS}"

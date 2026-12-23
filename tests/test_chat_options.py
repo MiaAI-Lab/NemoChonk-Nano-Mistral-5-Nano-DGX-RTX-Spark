@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-from http_server import make_handler
+from http_server import _parse_args, make_handler
 from tekken_tokenizer import TekkenTokenizer
 
 
@@ -219,6 +219,15 @@ class ChatOptionsTest(unittest.TestCase):
         calls = [tc["function"] for c in choices for tc in c["delta"].get("tool_calls", [])]
         self.assertEqual(calls[0]["name"], "lookup")
         self.assertEqual(json.loads("".join(c["arguments"] for c in calls)), {"id": 42})
+
+    def test_custom_served_model_name_cli_and_env(self):
+        base = ["--socket", "/tmp/test.sock", "--model-dir", "/tmp/model"]
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(_parse_args(base).model_name, "NemoChonk-Nano")
+        with patch.dict(os.environ, {"MODEL_NAME": "custom-env-name"}, clear=True):
+            self.assertEqual(_parse_args(base).model_name, "custom-env-name")
+            self.assertEqual(_parse_args([*base, "--model-name", "cli-name"]).model_name, "cli-name")
+            self.assertEqual(_parse_args([*base, "--served-model-name", "vllm-alias"]).model_name, "vllm-alias")
 
 
 if __name__ == "__main__":

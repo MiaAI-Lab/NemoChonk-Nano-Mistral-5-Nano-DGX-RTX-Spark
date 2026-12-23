@@ -1005,16 +1005,26 @@ def _run_multiprocess_master(args: argparse.Namespace) -> None:
                 p.kill()
 
 
-def main() -> None:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("--socket", required=True, help="Unix socket path of nemochonk_engine")
     ap.add_argument("--model-dir", required=True, help="Model directory containing tekken.json")
-    ap.add_argument("--model-name", default="NemoChonk-Nano")
+    ap.add_argument(
+        "--model-name",
+        "--served-model-name",
+        dest="model_name",
+        default=os.environ.get("MODEL_NAME", "NemoChonk-Nano"),
+        help="Exposed OpenAI model ID (alias: --served-model-name; default: $MODEL_NAME or NemoChonk-Nano)",
+    )
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8888)
     ap.add_argument("--workers", type=int, default=int(os.environ.get("HTTP_WORKERS", "4")))
     ap.add_argument("--reuse-port", action="store_true", help="Enable SO_REUSEPORT (used by multiprocess workers)")
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main() -> None:
+    args = _parse_args()
 
     if args.workers > 1:
         _run_multiprocess_master(args)
