@@ -1519,6 +1519,59 @@ void test_tc_moe_multitile_and_small_n_gemv(cublasLtHandle_t lt, cudaStream_t st
         std::string lbl = "Zero-Sync GPU Dedup MoE Parity (T=" + std::to_string(T_d) + ", heavy overlap)";
         check_pass(lbl.c_str(), max_e < 0.05, max_e);
 
+        if (T_d == 4) {
+            // Fused router top-k + dedup path (T<=8): ids/weights bitwise identical and identical MoE output.
+            float *d_logits, *d_bias, *d_wts2, *d_acc2, *d_dummy_gw;
+            int32_t *d_ids2, *d_dummy_gi;
+            __nv_bfloat16 *d_out2;
+            NC_CUDA_CHECK(cudaMalloc(&d_logits, T_d * E * 4));
+            NC_CUDA_CHECK(cudaMalloc(&d_bias, E * 4));
+            NC_CUDA_CHECK(cudaMalloc(&d_ids2, T_d * TOP_K * 4));
+            NC_CUDA_CHECK(cudaMalloc(&d_wts2, T_d * TOP_K * 4));
+            NC_CUDA_CHECK(cudaMalloc(&d_acc2, static_cast<size_t>(T_d) * L * 4));
+            NC_CUDA_CHECK(cudaMalloc(&d_out2, static_cast<size_t>(T_d) * L * 2));
+            NC_CUDA_CHECK(cudaMalloc(&d_dummy_gi, T_d * TOP_K * 4));
+            NC_CUDA_CHECK(cudaMalloc(&d_dummy_gw, T_d * TOP_K * 4));
+            std::vector<float> h_logits(T_d * E), h_bias(E);
+            for (auto& v : h_logits) v = 0.5f * nd(rng);
+            for (auto& v : h_bias)   v = 0.05f * nd(rng);
+            NC_CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice));
+            NC_CUDA_CHECK(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * 4, cudaMemcpyHostToDevice));
+
+            launch_sigmoid_bias_topk(d_logits, d_bias, d_ids, d_wts, T_d, E, TOP_K, 3.16f, stream);
+            launch_moe_mxfp4_latent(dx, d_ids, d_wts, exp, d_inter, d_acc, d_out_bat, T_d, 16.0f, stream);
+            launch_router_topk_dedup_small(d_logits, d_bias, d_ids2, d_wts2, d_acc2,
+                                           T_d, E, TOP_K, 3.16f, L, stream);
+            // Pass non-null gather scratch pointers like the engine does; the fused path must ignore
+            // them and use its g_dedup maps instead.
+            launch_moe_mxfp4_latent(dx, d_ids2, d_wts2, exp, d_inter, d_acc2, d_out2, T_d, 16.0f, stream,
+                                    nullptr, 0, nullptr, nullptr, d_dummy_gi, d_dummy_gw, true);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<int32_t> id1(T_d * TOP_K), id2(T_d * TOP_K);
+            std::vector<float> wt1(T_d * TOP_K), wt2(T_d * TOP_K);
+            NC_CUDA_CHECK(cudaMemcpy(id1.data(), d_ids, id1.size() * 4, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(id2.data(), d_ids2, id2.size() * 4, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(wt1.data(), d_wts, wt1.size() * 4, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(wt2.data(), d_wts2, wt2.size() * 4, cudaMemcpyDeviceToHost));
+            int topk_bit_diffs = 0;
+            for (size_t i = 0; i < id1.size(); ++i) {
+                if (id1[i] != id2[i]) topk_bit_diffs++;
+                if (std::memcmp(&wt1[i], &wt2[i], sizeof(float)) != 0) topk_bit_diffs++;
+            }
+            check_pass("Fused Router Top-K+Block-Dedup TopK Bitwise Parity (T=4, E=32)", topk_bit_diffs == 0,
+                       static_cast<double>(topk_bit_diffs), "bit_diffs");
+            std::vector<__nv_bfloat16> h_bat2(T_d * L), h_out2(T_d * L);
+            NC_CUDA_CHECK(cudaMemcpy(h_bat2.data(), d_out_bat, h_bat2.size() * 2, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(h_out2.data(), d_out2, h_out2.size() * 2, cudaMemcpyDeviceToHost));
+            double max_e2 = 0.0;
+            for (size_t i = 0; i < h_bat2.size(); ++i) {
+                max_e2 = std::max(max_e2, std::abs(double(__bfloat162float(h_bat2[i])) - double(__bfloat162float(h_out2[i]))));
+            }
+            check_pass("Fused Router Top-K+Block-Dedup MoE Parity (T=4, E=32)", max_e2 == 0.0, max_e2);
+            cudaFree(d_logits); cudaFree(d_bias); cudaFree(d_ids2); cudaFree(d_wts2);
+            cudaFree(d_acc2); cudaFree(d_out2); cudaFree(d_dummy_gi); cudaFree(d_dummy_gw);
+        }
+
         cudaFree(dx); cudaFree(d_w1_bf); cudaFree(d_w2_bf);
         cudaFree(exp.w1_data); cudaFree(exp.w1_scale); cudaFree(exp.w2_data); cudaFree(exp.w2_scale);
         cudaFree(d_inter); cudaFree(d_acc); cudaFree(d_out_bat); cudaFree(d_out_ref);

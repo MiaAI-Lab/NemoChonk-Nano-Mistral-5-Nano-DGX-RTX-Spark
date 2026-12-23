@@ -1304,11 +1304,23 @@ void NemoChonkEngine::run_routed_moe(
     gate_w.mode  = WeightQuantMode::BF16;
 
     launch_linear_f32_out(shortcut_normed, gate_w, scratch_.moe_router_logits, T, stream);
-    launch_sigmoid_bias_topk(
-        scratch_.moe_router_logits, moe.router_biases,
-        scratch_.moe_topk_ids, scratch_.moe_topk_weights,
-        T, weights_.cfg.moe_num_experts, weights_.cfg.moe_top_k,
-        weights_.cfg.moe_routed_scale, stream);
+    const bool fuse_router_dedup = (T >= 2 && T <= 8 &&
+                                    weights_.cfg.moe_num_experts <= 512 &&
+                                    weights_.cfg.moe_top_k <= 16 &&
+                                    weights_.cfg.moe_latent_dim <= 1024);
+    if (fuse_router_dedup) {
+        launch_router_topk_dedup_small(
+            scratch_.moe_router_logits, moe.router_biases,
+            scratch_.moe_topk_ids, scratch_.moe_topk_weights, scratch_.moe_accum_f32,
+            T, weights_.cfg.moe_num_experts, weights_.cfg.moe_top_k,
+            weights_.cfg.moe_routed_scale, weights_.cfg.moe_latent_dim, stream);
+    } else {
+        launch_sigmoid_bias_topk(
+            scratch_.moe_router_logits, moe.router_biases,
+            scratch_.moe_topk_ids, scratch_.moe_topk_weights,
+            T, weights_.cfg.moe_num_experts, weights_.cfg.moe_top_k,
+            weights_.cfg.moe_routed_scale, stream);
+    }
 
     launch_linear(lt_handle_, shortcut_normed, moe.routed_down_proj, scratch_.moe_latent_in,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, stream);
@@ -1318,7 +1330,7 @@ void NemoChonkEngine::run_routed_moe(
         moe.experts, scratch_.moe_inter, scratch_.moe_accum_f32, scratch_.moe_latent_o,
         T, weights_.cfg.clamp_scale, stream,
         scratch_.w_dequant, scratch_.w_dequant_bytes, scratch_.moe_x_grouped, scratch_.moe_o_grouped,
-        scratch_.moe_gather_idx, scratch_.moe_gather_wt);
+        scratch_.moe_gather_idx, scratch_.moe_gather_wt, fuse_router_dedup);
 
     launch_rmsnorm(scratch_.moe_latent_o, moe.routed_norm, scratch_.moe_latent_n,
                    T, weights_.cfg.moe_latent_dim, weights_.cfg.norm_eps, stream);
