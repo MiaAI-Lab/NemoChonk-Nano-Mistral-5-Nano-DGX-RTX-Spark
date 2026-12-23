@@ -172,27 +172,7 @@ def _extract_prediction_text(pred: Any) -> str:
 
 
 def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
-    """Reject unsupported tool_choice / response_format values instead of silently ignoring them."""
-    if "tool_choice" in body and body["tool_choice"] is not None:
-        tc = body["tool_choice"]
-        if tc != "auto":
-            if tc in ("none", "required"):
-                return (
-                    "tool_choice",
-                    f"Unsupported tool_choice={tc!r}: this server does not enforce tool call "
-                    "constraints (only omitted or 'auto' is supported).",
-                )
-            if isinstance(tc, dict):
-                return (
-                    "tool_choice",
-                    "Unsupported tool_choice: named/object tool_choice constraints are not "
-                    "supported by this server (only omitted or 'auto' is supported).",
-                )
-            return (
-                "tool_choice",
-                f"Invalid tool_choice={tc!r}: expected 'auto' or omitted.",
-            )
-
+    """Validate response format before encoding the tool constraints."""
     if "response_format" in body and body["response_format"] is not None:
         rf = body["response_format"]
         if not isinstance(rf, dict):
@@ -460,6 +440,8 @@ def make_handler(
             self.send_response(code)
             self._cors_headers()
             self.send_header("Content-Type", content_type)
+            if content_type == "text/event-stream":
+                self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -573,6 +555,12 @@ def make_handler(
 
         def _handle_chat(self, body: dict[str, Any]) -> None:
             constraint_err = _validate_chat_constraints(body)
+            forced = None
+            if constraint_err is None:
+                try:
+                    forced = tokenizer.forced_tool(body.get("tool_choice"), body.get("tools"))
+                except ValueError as exc:
+                    constraint_err = ("tool_choice", str(exc))
             if constraint_err is not None:
                 param, msg = constraint_err
                 self._send_json(
@@ -591,6 +579,11 @@ def make_handler(
             messages = body.get("messages", [])
             effort = body.get("reasoning_effort", "high")
             tools = body.get("tools")
+            if forced and isinstance(body["tool_choice"], dict):
+                # Show only the eligible definition on a named request. The GPU
+                # still enforces the header, even when user text names a rival.
+                selected = body["tool_choice"]["function"]["name"]
+                tools = [tool for tool in tools if tool["function"]["name"] == selected]
 
             tmp_img_paths: list[str] = []
             shm_slots: list[int] = []
@@ -622,6 +615,9 @@ def make_handler(
                     "seed": int(body.get("seed", int(time.time() * 1000) & 0xFFFFFFFF)),
                     "stop_ids": [tokenizer.eos_id],
                 }
+                if forced:
+                    req["tool_header_ids"] = forced.wire_ids()
+                    req["stop_ids"].append(forced.start_id)
                 if img_descs:
                     req["images"] = img_descs
                 pred_text = _extract_prediction_text(body.get("prediction"))
@@ -631,7 +627,9 @@ def make_handler(
                 req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
                 created = int(time.time())
 
-                if body.get("stream", False):
+                # Buffer forced calls until validated, including for SSE clients.
+                # Once headers have been sent we can't return a clean HTTP error.
+                if body.get("stream", False) and not forced:
                     self.send_response(200)
                     self._cors_headers()
                     self.send_header("Content-Type", "text/event-stream")
@@ -800,13 +798,26 @@ def make_handler(
                 for ev in client.stream_tokens(req):
                     if "token" in ev:
                         tok = int(ev["token"])
-                        if tok != tokenizer.eos_id:
+                        if forced or tok != tokenizer.eos_id:
                             gen_ids.append(tok)
                     elif ev.get("done"):
                         stats = ev
 
-                text = tokenizer.decode_ids(gen_ids, skip_special=False)
-                reasoning, content, tool_calls = split_reasoning_and_tools(text)
+                if forced:
+                    try:
+                        if stats.get("tool_header") is not True:
+                            raise ValueError("Missing engine confirmation")
+                        tool_calls = [forced.parse(tokenizer, gen_ids)]
+                    except (ValueError, RecursionError):
+                        self._send_json(502, {"error": {
+                            "type": "server_error", "code": "invalid_tool_call",
+                            "message": "The model did not complete a valid call to the requested function.",
+                        }})
+                        return
+                    reasoning, content = None, None
+                else:
+                    text = tokenizer.decode_ids(gen_ids, skip_special=False)
+                    reasoning, content, tool_calls = split_reasoning_and_tools(text)
                 msg: dict[str, Any] = {"role": "assistant", "content": content}
                 if reasoning is not None:
                     msg["reasoning"] = reasoning
@@ -816,6 +827,23 @@ def make_handler(
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
                 c_toks = stats.get("cached_tokens", 0)
                 g_toks = stats.get("generated_tokens", len(gen_ids))
+                usage = {
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": g_toks,
+                    "total_tokens": p_toks + g_toks,
+                    "prompt_tokens_details": {"cached_tokens": c_toks},
+                }
+                if forced and body.get("stream", False):
+                    base = {"id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name}
+                    delta = {"role": "assistant", "tool_calls": [{"index": 0, **tool_calls[0]}]}
+                    first = {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                    last = {
+                        **base, "usage": usage,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    }
+                    events = f"data: {json.dumps(first)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
+                    self._send_text(200, events, "text/event-stream")
+                    return
                 self._send_json(
                     200,
                     {
@@ -830,12 +858,7 @@ def make_handler(
                                 "finish_reason": "tool_calls" if tool_calls else "stop",
                             }
                         ],
-                        "usage": {
-                            "prompt_tokens": p_toks,
-                            "completion_tokens": g_toks,
-                            "total_tokens": p_toks + g_toks,
-                            "prompt_tokens_details": {"cached_tokens": c_toks},
-                        },
+                        "usage": usage,
                         "nemochonk_metrics": {
                             "prefill_tok_s": stats.get("prefill_tok_s", 0.0),
                             "decode_tok_s": stats.get("decode_tok_s", 0.0),
