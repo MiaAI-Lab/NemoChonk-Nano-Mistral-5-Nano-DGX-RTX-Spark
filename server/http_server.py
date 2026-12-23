@@ -608,6 +608,13 @@ def make_handler(
             path = self.path.split("?", 1)[0]
             if path.startswith("/v1/") and not self._check_auth():
                 return
+            if path not in ("/v1/chat/completions", "/v1/completions"):
+                # before the body is read: a caller probing an endpoint (POST /internal/persist with no body) gets
+                # 404, where the JSON check answered 400. The unread body would be the next request on this
+                # keep-alive connection, so it closes
+                self.close_connection = True
+                self._send_json(404, {"error": "not found"})
+                return
             max_body = int(os.environ.get("NC_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -632,10 +639,8 @@ def make_handler(
 
             if path == "/v1/chat/completions":
                 self._handle_chat(body)
-            elif path == "/v1/completions":
-                self._handle_completion(body)
             else:
-                self._send_json(404, {"error": "not found"})
+                self._handle_completion(body)
 
         def _handle_chat(self, body: dict[str, Any]) -> None:
             constraint_err = _validate_chat_constraints(body)
