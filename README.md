@@ -230,6 +230,38 @@ curl http://localhost:8888/v1/chat/completions \
 
 ---
 
+## Required and named function calls
+
+Rebuild the engine and restart the HTTP server together. The official Tekken
+v15 tokenizer supplies token IDs for the function names and control markers.
+Provide 1 to 128 function tools with distinct names and one of these options.
+
+- `"tool_choice": "required"` lets the model choose one declared function.
+- `"tool_choice": {"type":"function","function":{"name":"calculator"}}` limits the choice to that function.
+
+Named requests expose only the requested function definition to the model.
+Changing this selection can reduce prompt cache reuse across turns.
+
+The engine masks the next token through the function name and argument marker.
+The header counts toward the completion budget and starts immediately, skipping
+free-form reasoning. Speculative decoding resumes for arguments. The server
+checks that arguments form a complete JSON object. Validate them against the
+function schema before execution. Strict function schemas in forced mode,
+`tool_choice: "none"` and JSON response formats return HTTP 400.
+
+Forced streams wait for the full call before emitting the tool delta, finish
+event with usage and `[DONE]`. Invalid or truncated calls return HTTP 502
+before any tool delta is sent. Ordinary automatic streaming stays incremental.
+
+Run the host tests without a GPU from the repository root.
+
+```sh
+mkdir -p build
+c++ -std=c++17 -Iinclude tests/test_tool_choice.cpp -o build/test_tool_choice
+build/test_tool_choice
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
 ## Credits
 
 - **Engine & launcher:** created by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (`nemochonk-engine`, custom SM120/SM121 CUDA kernels, speculative PCA draft head, paged FP8 DSA stack, serving runtime, and DGX/RTX Spark launchers).
