@@ -80,15 +80,16 @@ std::vector<int> extract_json_int_array(const std::string& line, const std::stri
     return parse_int_list(line.substr(p + 1, e - p - 1));
 }
 
-std::vector<nc::ImageInput> extract_json_images(const std::string& line, nc_shm_ring_t* shm_ring) {
-    std::vector<nc::ImageInput> imgs;
+// The request's images, in order. False when one of them cannot be read: the prompt still holds its [IMG] tokens,
+// and the next image's embeddings would shift into its span.
+bool extract_json_images(const std::string& line, nc_shm_ring_t* shm_ring, std::vector<nc::ImageInput>& imgs) {
     std::string pat = "\"images\"";
     auto p = line.find(pat);
-    if (p == std::string::npos) return imgs;
+    if (p == std::string::npos) return true;
     p = line.find('[', p + pat.size());
-    if (p == std::string::npos) return imgs;
+    if (p == std::string::npos) return true;
     auto end = line.find(']', p + 1);
-    if (end == std::string::npos) return imgs;
+    if (end == std::string::npos) return true;
     std::string arr = line.substr(p + 1, end - p - 1);
 
     size_t pos = 0;
@@ -130,10 +131,12 @@ std::vector<nc::ImageInput> extract_json_images(const std::string& line, nc_shm_
             if (f.read(reinterpret_cast<char*>(img.rgb_chw.data()), n_floats * sizeof(float))) {
                 img.content_hash = img.ensure_hash();
                 imgs.push_back(std::move(img));
+                continue;
             }
         }
+        return false;
     }
-    return imgs;
+    return true;
 }
 
 bool send_all(int fd, const std::string& s) {
@@ -495,7 +498,12 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 }
                 creq.prompt_ids     = extract_json_int_array(req, "prompt_ids");
                 creq.prediction_ids = extract_json_int_array(req, "prediction_ids");
-                creq.images         = extract_json_images(req, shm_ring);
+                if (!extract_json_images(req, shm_ring, creq.images)) {
+                    send_all(cli, "{\"error\":\"image " + std::to_string(creq.images.size()) +
+                                  " could not be read from shared memory or its file\"}\n");
+                    close(cli);
+                    return;
+                }
                 creq.params.temperature = static_cast<float>(extract_json_num(req, "temperature", 1.0));
                 creq.params.top_p       = static_cast<float>(extract_json_num(req, "top_p", 1.0));
                 creq.params.min_p       = static_cast<float>(extract_json_num(req, "min_p", 0.005));

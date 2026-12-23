@@ -412,6 +412,10 @@ def _format_prometheus_metrics(h: dict[str, Any], model_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+class EngineError(RuntimeError):
+    """The engine refused a request with an error event, such as an image it could not read (src/main.cpp)."""
+
+
 def _generate(
     client: EngineClient,
     req: dict[str, Any],
@@ -448,6 +452,8 @@ def _generate(
                 if ev.get("keepalive"):
                     yield ev
                     continue
+                if "error" in ev:
+                    raise EngineError(str(ev["error"]))
                 if ev.get("done"):
                     ev["reasoning_tokens"] = reasoning
                     if cut:
@@ -1044,6 +1050,15 @@ def make_handler(
                         },
                     },
                 )
+            except EngineError as exc:
+                if not sse_open:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "server_error"}})
+                else:
+                    try:
+                        self.wfile.write(_sse_error(str(exc)))
+                        self.wfile.flush()
+                    except OSError:
+                        pass
             except Exception as exc:
                 import traceback
                 traceback.print_exc()

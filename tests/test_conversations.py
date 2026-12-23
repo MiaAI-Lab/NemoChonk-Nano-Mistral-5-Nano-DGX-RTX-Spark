@@ -39,6 +39,9 @@ class FakeEngine:
 
     def stream_tokens(self, req, keepalive_s=0.0):
         self.requests.append(req)
+        if self.end == "error":  # the engine refuses a request before its first token (src/main.cpp)
+            yield {"error": "image 0 could not be read from shared memory or its file"}
+            return
         for tok in self.out_ids:
             yield {"token": tok}
         if self.end == "reset":
@@ -236,6 +239,15 @@ class ConversationsTest(unittest.TestCase):
         status, payload, _ = self.post(self.ids("Hel"), end="eof", messages=[USER])
         self.assertEqual(status, 500)
         self.assertIn("error", json.loads(payload))
+
+    def test_engine_error_event_is_an_http_error(self):
+        status, payload, _ = self.post([], end="error", messages=[USER])
+        self.assertEqual(status, 500)
+        self.assertIn("could not be read", json.loads(payload)["error"]["message"])
+        status, payload, raw = self.post([], end="error", messages=[USER], stream=True)
+        events = self.events(payload)
+        self.assertEqual((status, raw.count("HTTP/1.1 "), events[-1]), (200, 1, "[DONE]"))
+        self.assertIn("could not be read", json.loads(events[-2])["error"]["message"])
 
     def test_tool_reply_has_null_content(self):
         msg = json.loads(self.post(self.ids('[TOOL_CALLS]f[ARGS]{"a": 1}</s>'), messages=[USER])[1])
