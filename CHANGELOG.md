@@ -26,6 +26,7 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 - **Tool call ids repeated across replies**: a call the model wrote without `[CALL_ID]` got `call_0`, `call_1`, ... in every reply, so a conversation's second tool turn reused the first one's ids, and clients that key results by id (Claude Code) matched results to the wrong call. Such calls now get `call_` and 24 random hex digits, as forced calls already did. Ids are not in the Tekken prompt, so prefix caching is unchanged.
 - **`tool_choice: "none"` answered 400**: OpenAI accepts it, and agent clients send it. The tools stay in the prompt, since Tekken places them after the system prompt and dropping them would re-prefill the whole history, and a `[TOOL_CALLS]` token ends the reply with `finish_reason` `"stop"`.
 - **A POST to an unknown path answered 400** (`invalid JSON`) when its body was empty, because the body was parsed before the path was checked. It now gets 404 before the body is read.
+- **Request fields**: `temperature`, `top_p` or `min_p` sent as `null` answered 500 and now take their defaults. `parallel_tool_calls: false` was ignored; the reply now keeps its first call. Unseeded requests drew their seed from the millisecond clock, and `/v1/completions` used 42, so identical unseeded requests could repeat a sample; they now get a random seed.
 
 ## v1.03 — 2026-12-23
 

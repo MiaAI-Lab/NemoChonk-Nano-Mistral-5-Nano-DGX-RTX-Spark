@@ -336,6 +336,39 @@ class ConversationsTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Earlier.</s>", self.prompt())
 
+    def test_null_sampling_fields_take_their_defaults(self):
+        status, payload, _ = self.post(self.ok, messages=[USER], temperature=None, top_p=None, min_p=None)
+        self.assertEqual(status, 200, payload[:200])
+        req = self.engine.requests[-1]
+        self.assertEqual((req["temperature"], req["top_p"], req["min_p"]), (1.0, 1.0, 0.005))
+
+    def test_unseeded_requests_get_different_seeds(self):
+        seeds = []
+        with patch("time.time", return_value=1798000000.0):  # two requests in the same millisecond
+            for _ in range(2):
+                self.post(self.ok, messages=[USER])
+                seeds.append(self.engine.requests[-1]["seed"])
+        self.assertNotEqual(seeds[0], seeds[1])
+        self.post(self.ok, messages=[USER], seed=-1)
+        self.assertEqual(self.engine.requests[-1]["seed"], 0xFFFFFFFF)
+
+    def test_parallel_tool_calls_false_keeps_the_first_call(self):
+        two = self.ids('[TOOL_CALLS]get_weather[ARGS]{"city": "Athens"}[TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}</s>')
+        for stream in (False, True):
+            for flag, want in ((False, 1), (True, 2), (None, 2)):
+                body = {} if flag is None else {"parallel_tool_calls": flag}
+                status, payload, _ = self.post(two, messages=[USER], tools=[WEATHER], stream=stream, **body)
+                self.assertEqual(status, 200, payload[:200])
+                if stream:
+                    _, _, args, finish = self.streamed(payload)
+                    calls = list(args.values())
+                else:
+                    choice = json.loads(payload)["choices"][0]
+                    calls = [c["function"]["arguments"] for c in choice["message"]["tool_calls"]]
+                    finish = choice["finish_reason"]
+                self.assertEqual((len(calls), finish), (want, "tool_calls"), f"stream={stream} flag={flag}")
+                self.assertIn("Athens", calls[0])
+
 
 class UnknownPathTest(unittest.TestCase):
     def test_post_to_an_unknown_path_is_404_without_reading_the_body(self):

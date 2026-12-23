@@ -8,6 +8,7 @@ import ctypes
 import hmac
 import json
 import os
+import secrets
 import select
 import signal
 import socket
@@ -482,6 +483,19 @@ def _generate(
         cur = dict(req, prompt_ids=prompt + generated, max_tokens=int(req["max_tokens"]) - len(generated))
 
 
+def _num(body: dict[str, Any], key: str, default: float) -> float:
+    """A sampling field, with an explicit null read as unset (OpenAI clients send `"temperature": null`)."""
+    v = body.get(key)
+    return default if v is None else float(v)
+
+
+def _seed(body: dict[str, Any]) -> int:
+    """The request's seed in 32 bits (the engine casts it from a double to uint64, where a negative value is
+    undefined), or a random one: a fixed default or the millisecond clock made unseeded requests repeat a sample."""
+    v = body.get("seed")
+    return (secrets.randbits(32) if v is None else int(v)) & 0xFFFFFFFF
+
+
 def _sse_error(message: str) -> bytes:
     """An OpenAI-style error event and the stream's end, for a stream that cannot finish."""
     err = {"error": {"message": message, "type": "server_error"}}
@@ -727,12 +741,11 @@ def make_handler(
                 think_ids = (tokenizer.special_id("[THINK]"), tokenizer.special_id("[/THINK]"))
                 req: dict[str, Any] = {
                     "prompt_ids": prompt_ids,
-                    "temperature": float(body.get("temperature", 1.0)),
-                    "top_p": float(body.get("top_p", 1.0)),
-                    "min_p": float(body.get("min_p", 0.005)),
+                    "temperature": _num(body, "temperature", 1.0),
+                    "top_p": _num(body, "top_p", 1.0),
+                    "min_p": _num(body, "min_p", 0.005),
                     "max_tokens": int(max_toks),
-                    # the engine casts the seed from a double to uint64, where a negative value is undefined
-                    "seed": int(body.get("seed", int(time.time() * 1000))) & 0xFFFFFFFF,
+                    "seed": _seed(body),
                     "stop_ids": [tokenizer.eos_id],
                 }
                 if forced:
@@ -742,6 +755,7 @@ def make_handler(
                 # prompt and dropping them would re-prefill the whole history, and a call ends the reply. The engine
                 # stops on the token inside the reasoning too, so such a reply keeps only its reasoning
                 no_call = tokenizer.special_id("[TOOL_CALLS]") if body.get("tool_choice") == "none" else None
+                one_call = body.get("parallel_tool_calls") is False
                 if no_call is not None:
                     req["stop_ids"].append(no_call)
                 if img_descs:
@@ -765,6 +779,7 @@ def make_handler(
                     sse_open = True
 
                     in_think = open_think
+                    dropping = False
                     tc_streamer = _ToolCallStreamer()
                     utf8_pending: list[int] = []
                     sse_buf = bytearray()
@@ -824,6 +839,13 @@ def make_handler(
                                 continue
                             if piece == "[/THINK]":
                                 in_think = False
+                                continue
+                            if dropping:
+                                continue
+                            if piece == "[TOOL_CALLS]" and not in_think and one_call and tc_streamer.index >= 0:
+                                # parallel_tool_calls false: the reply keeps its first call. The model still
+                                # finishes the rest, which is dropped, so the engine ends the request as usual
+                                dropping = True
                                 continue
                             if piece == "[TOOL_CALLS]" and not in_think:
                                 # Flush any preceding content text immediately so it never stalls behind tool args.
@@ -964,6 +986,8 @@ def make_handler(
                 else:
                     reasoning, content, tool_calls = tokenizer.split_reply(
                         [think_ids[0], *gen_ids] if open_think else gen_ids)
+                    if one_call:
+                        tool_calls = tool_calls[:1]
                 msg: dict[str, Any] = {"role": "assistant", "content": content or (None if tool_calls else "")}
                 if reasoning is not None:
                     msg["reasoning"] = reasoning
@@ -1049,11 +1073,11 @@ def make_handler(
                 prompt_ids = [tokenizer.bos_id] + tokenizer.encode_text(prompt)
                 req = {
                     "prompt_ids": prompt_ids,
-                    "temperature": float(body.get("temperature", 1.0)),
-                    "top_p": float(body.get("top_p", 1.0)),
-                    "min_p": float(body.get("min_p", 0.005)),
+                    "temperature": _num(body, "temperature", 1.0),
+                    "top_p": _num(body, "top_p", 1.0),
+                    "min_p": _num(body, "min_p", 0.005),
                     "max_tokens": int(body.get("max_tokens", 256)),
-                    "seed": int(body.get("seed", 42)) & 0xFFFFFFFF,
+                    "seed": _seed(body),
                     "stop_ids": [tokenizer.eos_id],
                 }
                 gen_ids: list[int] = []
