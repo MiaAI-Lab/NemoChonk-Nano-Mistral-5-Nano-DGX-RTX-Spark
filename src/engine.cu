@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <math_constants.h>
 #include <memory>
 #include <string>
 
@@ -3738,6 +3739,26 @@ void NemoChonkEngine::enqueue_request(ConcurrentRequest req) {
     queue_cv_.notify_one();
 }
 
+// Apply to one target row before the ordinary greedy or stochastic sampler.
+// Passing a bounded sorted list by value avoids per-step device allocations.
+static __global__ void mask_tool_header(float* logits, int vocab, AllowedTokens allowed) {
+    int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= vocab) return;
+    int lo = 0, hi = allowed.count;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (allowed.ids[mid] < token) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == allowed.count || allowed.ids[lo] != token) logits[token] = -CUDART_INF_F;
+}
+
+static void constrain_header(const ToolHeader& header, float* row, int vocab, cudaStream_t stream) {
+    if (!header.active()) return;
+    mask_tool_header<<<(vocab + 255) / 256, 256, 0, stream>>>(row, vocab, header.allowed());
+    NC_CUDA_CHECK(cudaGetLastError());
+}
+
 void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     struct ActiveSession {
         int slot_id = -1;
@@ -3782,7 +3803,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             if (owns_img_idx && d_img_embed_idx_full) cudaFree(d_img_embed_idx_full);
         }
 
+        bool emit(int tok) {
+            if (!req.tool_header.advance(tok)) return false;
+            return !req.on_token || req.on_token(tok);
+        }
+
         bool is_stop(int tok) const {
+            // The opening marker is also the stop token for a second call.
+            if (req.tool_header.active()) return false;
             if (tok == 2) return true;
             for (int s : req.params.stop_token_ids) {
                 if (tok == s) return true;
@@ -4409,6 +4437,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
 
                 launch_linear_f32_out(last_h, weights_.lm_head, scratch_.logits_f32, 1, main_stream_);
+                constrain_header(sess.req.tool_header, scratch_.logits_f32, weights_.cfg.vocab_size, main_stream_);
                 launch_parallel_sample_one(
                     scratch_.logits_f32, weights_.cfg.vocab_size,
                     sess.req.params.temperature, sess.req.params.min_p, sess.req.params.greedy,
@@ -4425,7 +4454,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
                 sess.stats.generated_tokens = 1;
                 generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
-                bool keep_going = sess.req.on_token ? sess.req.on_token(sess.cur_tok) : true;
+                bool keep_going = sess.emit(sess.cur_tok);
                 if (!keep_going || sess.is_stop(sess.cur_tok) || sess.stats.generated_tokens >= sess.req.params.max_tokens) {
                     finish_session(pf_slot);
                 }
@@ -4644,6 +4673,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 launch_linear_f32_out(scratch_.mtp_hidden, weights_.lm_head, scratch_.logits_f32, B_pf, main_stream_);
                 for (int l = 0; l < B_pf; ++l) {
                     auto& sess = *active[packed_slots[l]];
+                    constrain_header(sess.req.tool_header, scratch_.logits_f32 + static_cast<size_t>(l) * V_pf,
+                                     V_pf, main_stream_);
                     launch_parallel_sample_one(
                         scratch_.logits_f32 + static_cast<size_t>(l) * V_pf, V_pf,
                         sess.req.params.temperature, sess.req.params.min_p, sess.req.params.greedy,
@@ -4669,7 +4700,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.t_decode_start = t1;
                     sess.stats.generated_tokens = 1;
                     generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
-                    bool keep_going = sess.req.on_token ? sess.req.on_token(sess.cur_tok) : true;
+                    bool keep_going = sess.emit(sess.cur_tok);
                     if (!keep_going || sess.is_stop(sess.cur_tok) || sess.stats.generated_tokens >= sess.req.params.max_tokens) {
                         finish_session(s);
                     }
@@ -4919,7 +4950,14 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int max_gpu_draft_k = 0;
         bool any_spec = false;
         bool any_sparse_draft = false;
+        bool masking_header = false;
         for (int b = 0; b < B; ++b) {
+            // Verify exactly one token while the next allowed set depends on
+            // this sample. Resume normal drafts as soon as [ARGS] is emitted.
+            if (active[dec_slots[b]]->req.tool_header.active()) {
+                used_k[b] = 0;
+                masking_header = true;
+            }
             if (depth_in[b].copy_k > 0 && used_k[b] > 0) {
                 used_copy_draft[b] = true;
             } else if (used_k[b] > 0) {
@@ -5269,7 +5307,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         const bool ext_long_ctx = (verify_max_valid > weights_.cfg.dsa_topk);
         const int64_t ext_score_cap = static_cast<int64_t>(scratch_.max_score_rows) * slots_[verify_lanes[0].slot_id].max_seq_len;
         const int ext_score_stride = static_cast<int>((ext_score_cap / std::max(1, total_rows)) & ~int64_t(15));
-        const bool can_ext_graph = trunk_graph_enabled_ && !env_pv_telemetry &&
+        // The fused graph has no insertion point between lm_head and sampling.
+        const bool can_ext_graph = !masking_header && trunk_graph_enabled_ && !env_pv_telemetry &&
             (total_rows >= 1 && total_rows <= 32) &&
             (B >= 1 && B <= SmqaLaneBatch::MAX_LANES) &&
             (!ext_long_ctx || verify_max_valid <= ext_score_stride) &&
@@ -5381,6 +5420,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             launch_linear_f32_out(scratch_.final_hidden, weights_.lm_head,
                                   scratch_.logits_f32, total_rows, main_stream_);
+            if (masking_header) {
+                for (int b = 0; b < B; ++b) {
+                    float* row = scratch_.logits_f32 + static_cast<size_t>(verify_lanes[b].row0) * V;
+                    constrain_header(active[dec_slots[b]]->req.tool_header, row, V, main_stream_);
+                }
+            }
 
             NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.d_pv_rows, scratch_.h_pin_pv_rows,
                                           static_cast<size_t>(total_rows) * sizeof(ParallelVerifyRowDesc),
@@ -5530,7 +5575,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 last_slot = i + 1;
                 sess.stats.generated_tokens++;
                 total_newly_emitted++;
-                bool ok = sess.req.on_token ? sess.req.on_token(verify_window[b][i + 1]) : true;
+                bool ok = sess.emit(verify_window[b][i + 1]);
                 if (!ok || sess.is_stop(verify_window[b][i + 1]) ||
                     sess.stats.generated_tokens >= params.max_tokens) {
                     stopped = true;
@@ -5543,7 +5588,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.cur_tok = ntok;
                 sess.stats.generated_tokens++;
                 total_newly_emitted++;
-                bool ok = sess.req.on_token ? sess.req.on_token(sess.cur_tok) : true;
+                bool ok = sess.emit(sess.cur_tok);
                 if (!ok || sess.is_stop(sess.cur_tok) ||
                     sess.stats.generated_tokens >= params.max_tokens) {
                     stopped = true;
