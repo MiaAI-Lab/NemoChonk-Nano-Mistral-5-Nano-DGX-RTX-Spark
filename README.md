@@ -266,6 +266,9 @@ build/test_tool_choice
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
+`tests/test_conversations.py` encodes prompts with the real Tekken v15 tokenizer, so it reads `tekken.json` from
+`MODEL_DIR` (default: `DEFAULT_MODEL_DIR` in `scripts/config.sh`) and skips when the file is missing.
+
 ## Credits
 
 - **Engine & launcher:** created by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** (`nemochonk-engine`, custom SM120/SM121 CUDA kernels, speculative PCA draft head, paged FP8 DSA stack, serving runtime, and DGX/RTX Spark launchers).

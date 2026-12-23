@@ -1,0 +1,266 @@
+"""Chat histories and replies that clients send, through the HTTP handler with the real Tekken v15 tokenizer.
+
+The tokenizer reads tekken.json from $MODEL_DIR (default: scripts/config.sh's DEFAULT_MODEL_DIR). Without it these
+tests are skipped. A fake engine replays fixed token ids, so no GPU, engine or listening socket is used.
+"""
+
+import base64
+import contextlib
+import io
+import json
+import os
+import socket
+import sys
+import unittest
+from http.client import HTTPResponse
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+from http_server import make_handler
+from tekken_tokenizer import TekkenTokenizer
+
+
+MODEL_DIR = Path(os.environ.get("MODEL_DIR") or Path.home() / "models/hf/NemoChonk-Nano-95B-A7B-Preview")
+SPECIALS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>")
+WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "w", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}}}}}
+USER = {"role": "user", "content": "weather?"}
+CALL = {"id": "call_abc", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Athens"}'}}
+CALLED = {"role": "assistant", "content": None, "tool_calls": [CALL]}
+
+
+class FakeEngine:
+    def __init__(self, out_ids, end="done"):
+        self.out_ids, self.end, self.requests = out_ids, end, []
+
+    def health(self):
+        return {"max_seq_len": 524288, "max_slots": 8}
+
+    def stream_tokens(self, req, keepalive_s=0.0):
+        self.requests.append(req)
+        for tok in self.out_ids:
+            yield {"token": tok}
+        if self.end == "reset":
+            raise ConnectionResetError("engine went away")
+        if self.end == "done":
+            yield {"done": True, "prompt_tokens": len(req["prompt_ids"]), "cached_tokens": 0,
+                   "generated_tokens": len(self.out_ids)}
+
+
+@unittest.skipUnless((MODEL_DIR / "tekken.json").is_file(), f"no tekken.json in {MODEL_DIR} (set MODEL_DIR)")
+class ConversationsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cls.tok = TekkenTokenizer(str(MODEL_DIR))
+        cls.ok = cls.ids("ok</s>")
+
+    @classmethod
+    def ids(cls, text):
+        """Reply ids, with the control tokens in `text` encoded as control tokens."""
+        special = cls.tok._mc_tok.instruct_tokenizer.tokenizer.get_special_token
+        out, i = [], 0
+        while i < len(text):
+            hit = next((s for s in SPECIALS if text.startswith(s, i)), None)
+            if hit:
+                out.append(special(hit))
+                i += len(hit)
+                continue
+            j = min([text.find(s, i) for s in SPECIALS if text.find(s, i) >= 0] or [len(text)])
+            out.extend(cls.tok.encode_text(text[i:j]))
+            i = j
+        return out
+
+    def post(self, out_ids, end="done", tokenizer=None, **body):
+        """(status, payload, raw reply) for one chat request through the real handler."""
+        self.engine = FakeEngine(out_ids, end)
+        data = json.dumps({"model": "test", **body}).encode()
+        request = (
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+            b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(data)
+        )
+        reply = io.BytesIO()
+        # A real socket pair as the connection: the handler asks it whether the client has left.
+        client, server = socket.socketpair()
+        sock = Mock(wraps=server)
+        sock.setsockopt = Mock()  # TCP_NODELAY does not apply to a Unix socket pair
+        sock.makefile.return_value = io.BytesIO(request + data)
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(self.engine, tokenizer or self.tok, "test")
+        env = {"API_KEY": "", "NC_API_KEY": "", "NC_MAX_BODY_BYTES": "1048576"}
+        try:
+            with patch.dict(os.environ, env), patch.object(handler, "log_message"), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                handler(sock, ("127.0.0.1", 1), None)
+        finally:
+            client.close()
+            server.close()
+        sock.makefile.return_value = io.BytesIO(reply.getvalue())
+        with HTTPResponse(sock) as response:
+            response.begin()
+            return response.status, response.read().decode(), reply.getvalue().decode("utf-8", "replace")
+
+    def prompt(self):
+        return self.tok.decode_ids(self.engine.requests[-1]["prompt_ids"])
+
+    @staticmethod
+    def events(payload):
+        return [line[6:] for line in payload.split("\n") if line.startswith("data: ")]
+
+    def streamed(self, payload):
+        """(content, reasoning, {index: arguments}, finish_reason) of an SSE body."""
+        content, reasoning, args, finish = "", "", {}, None
+        for event in self.events(payload):
+            if event == "[DONE]":
+                continue
+            chunk = json.loads(event)
+            if not chunk.get("choices"):
+                continue
+            delta = chunk["choices"][0]["delta"]
+            content += delta.get("content") or ""
+            reasoning += delta.get("reasoning") or ""
+            for tc in delta.get("tool_calls") or []:
+                args[tc["index"]] = args.get(tc["index"], "") + tc["function"].get("arguments", "")
+            finish = chunk["choices"][0].get("finish_reason") or finish
+        return content, reasoning, args, finish
+
+    def test_late_system_message_becomes_a_marked_user_turn(self):
+        messages = [{"role": "system", "content": "S1"}, USER, {"role": "assistant", "content": "a"},
+                    {"role": "system", "content": "Answer in French."}, {"role": "user", "content": "q2"}]
+        status, payload, _ = self.post(self.ok, messages=messages)
+        self.assertEqual(status, 200, payload[:200])
+        self.assertIn("[SYSTEM_PROMPT]S1[/SYSTEM_PROMPT]", self.prompt())
+        self.assertIn("[System instruction]\nAnswer in French.", self.prompt())
+        messages = [USER, CALLED, {"role": "tool", "tool_call_id": "call_abc", "content": "sun"},
+                    {"role": "system", "content": "be brief"}]
+        self.assertEqual(self.post(self.ok, messages=messages, tools=[WEATHER])[0], 200)
+
+    def test_empty_assistant_turn_is_left_out(self):
+        for empty in ({"role": "assistant", "content": ""},
+                      {"role": "assistant", "content": "", "reasoning_content": "hmm"},
+                      {"role": "assistant", "content": None, "tool_calls": []}):
+            with self.subTest(empty=empty):
+                status, payload, _ = self.post(self.ok, messages=[USER, empty, {"role": "user", "content": "again"}])
+                self.assertEqual(status, 200, payload[:200])
+                self.assertIn("again", self.prompt())
+
+    def test_tool_result_parts_reach_the_model_as_text_and_images(self):
+        messages = [USER, CALLED, {"role": "tool", "tool_call_id": "call_abc",
+                                   "content": [{"type": "text", "text": "sunny 20C"}]}]
+        status, payload, _ = self.post(self.ok, messages=messages, tools=[WEATHER])
+        self.assertEqual(status, 200, payload[:200])
+        self.assertIn("[TOOL_RESULTS]sunny 20C[/TOOL_RESULTS]", self.prompt())
+        try:
+            import cv2  # noqa: F401
+            from PIL import Image
+        except ImportError:
+            self.skipTest("the image part needs opencv and Pillow")
+        png = io.BytesIO()
+        Image.new("RGB", (56, 56), (200, 30, 30)).save(png, "PNG")
+        url = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()
+        messages[-1] = {"role": "tool", "tool_call_id": "call_abc", "content": [
+            {"type": "text", "text": "shot:"}, {"type": "image_url", "image_url": {"url": url}}]}
+        status, payload, _ = self.post(self.ok, messages=messages, tools=[WEATHER])
+        self.assertEqual(status, 200, payload[:200])
+        self.assertEqual(len(self.engine.requests[-1].get("images", [])), 1)
+        self.assertNotIn("base64", self.prompt())
+
+    def test_unanswered_tool_call_gets_a_placeholder_result(self):
+        messages = [USER, CALLED, {"role": "user", "content": "never mind"}, {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "hi"}]
+        self.assertEqual(self.post(self.ok, messages=messages, tools=[WEATHER])[0], 200)
+        self.assertIn("(no result: the call was not answered)", self.prompt())
+        status, _, _ = self.post(self.ok, messages=[USER, CALLED, {"role": "tool", "content": "sunny"}],
+                                 tools=[WEATHER])
+        self.assertEqual(status, 200)
+        self.assertIn("[TOOL_RESULTS]sunny[/TOOL_RESULTS]", self.prompt())
+
+    def test_tool_without_parameters(self):
+        status, payload, _ = self.post(self.ok, messages=[USER],
+                                       tools=[{"type": "function", "function": {"name": "now"}}])
+        self.assertEqual(status, 200, payload[:200])
+        self.assertIn("now", self.prompt())
+
+    def test_tool_with_fields_mistral_common_does_not_define(self):
+        tool = {"type": "function", "function": {"name": "now", "description": "the time",
+                                                 "response": {"type": "string"},
+                                                 "parameters": {"type": "object", "properties": {}}}}
+        status, payload, _ = self.post(self.ok, messages=[USER], tools=[tool])
+        self.assertEqual(status, 200, payload[:200])
+        self.assertIn("now", self.prompt())
+        self.assertNotIn("response", self.prompt())
+
+    def test_reasoning_effort_spellings(self):
+        for body in ({"chat_template_kwargs": {"reasoning_effort": "max"}}, {"reasoning": {"effort": "max"}}):
+            with self.subTest(body=body):
+                self.post(self.ok, messages=[USER], **body)
+                self.assertIn('"reasoning_effort": "max"', self.prompt())
+        self.post(self.ok, messages=[USER], reasoning_effort="low", chat_template_kwargs={"reasoning_effort": "max"})
+        self.assertIn('"reasoning_effort": "low"', self.prompt())
+
+    def test_tool_call_cut_off_by_max_tokens_reports_length(self):
+        cut = self.ids('[THINK]x[/THINK][TOOL_CALLS]write[ARGS]{"path": "a.py", "body": "print(')
+        whole = self.ids('[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{"a": 1}</s>')
+        for out, finish in ((cut, "length"), (whole, "tool_calls")):
+            with self.subTest(finish=finish):
+                self.assertEqual(self.streamed(self.post(out, messages=[USER], stream=True)[1])[3], finish)
+                reply = json.loads(self.post(out, messages=[USER])[1])
+                self.assertEqual(reply["choices"][0]["finish_reason"], finish)
+
+    def test_call_token_inside_the_reasoning_stays_reasoning(self):
+        out = self.ids('[THINK]I could call [TOOL_CALLS]f[ARGS]{"a": 1} maybe[/THINK]Answer: 4</s>')
+        content, _, args, finish = self.streamed(self.post(out, messages=[USER], stream=True)[1])
+        self.assertEqual((content, args, finish), ("Answer: 4", {}, "stop"))
+        msg = json.loads(self.post(out, messages=[USER])[1])["choices"][0]["message"]
+        self.assertEqual(msg["content"], "Answer: 4")
+        self.assertFalse(msg.get("tool_calls"))
+
+    def test_call_markup_spelled_in_text_stays_text(self):
+        text = 'Mistral calls look like [TOOL_CALLS]name[ARGS]{"a": 1} in raw output.'
+        out = self.ids("[THINK]x[/THINK]") + self.tok.encode_text(text) + self.ids("</s>")
+        choice = json.loads(self.post(out, messages=[USER])[1])["choices"][0]
+        self.assertEqual(choice["message"]["content"], text)
+        self.assertFalse(choice["message"].get("tool_calls"))
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(self.streamed(self.post(out, messages=[USER], stream=True)[1])[0], text)
+
+    def test_failed_stream_ends_with_an_error_event_and_done(self):
+        for end in ("reset", "eof"):
+            with self.subTest(end=end):
+                _, payload, raw = self.post(self.ids("[THINK]x[/THINK]Hel"), end=end, messages=[USER], stream=True)
+                events = self.events(payload)
+                self.assertEqual(raw.count("HTTP/1.1 "), 1)
+                self.assertEqual(events[-1], "[DONE]")
+                self.assertIn("error", json.loads(events[-2]))
+        status, payload, _ = self.post(self.ids("Hel"), end="eof", messages=[USER])
+        self.assertEqual(status, 500)
+        self.assertIn("error", json.loads(payload))
+
+    def test_tool_reply_has_null_content(self):
+        msg = json.loads(self.post(self.ids('[TOOL_CALLS]f[ARGS]{"a": 1}</s>'), messages=[USER])[1])
+        msg = msg["choices"][0]["message"]
+        self.assertIsNone(msg["content"])
+        self.assertTrue(msg["tool_calls"])
+
+    def test_small_request_fixes(self):
+        self.post(self.ok, messages=[{"role": "user", "content": [{"type": "input_text", "text": "hello there"}]}])
+        self.assertIn("[INST]hello there[/INST]", self.prompt())
+        self.assertEqual(self.post(self.ok, messages=[{"role": "user", "content": None}])[0], 200)
+        self.assertNotIn("None", self.prompt())
+        self.post(self.ok, messages=[USER], seed=-1)
+        self.assertTrue(0 <= self.engine.requests[-1]["seed"] < 2 ** 32)
+
+    def test_fallback_tokenizer_refuses_tools(self):
+        fallback = TekkenTokenizer.__new__(TekkenTokenizer)
+        fallback.__dict__.update(self.tok.__dict__)
+        fallback._mc_tok = None
+        fallback.special_by_str, fallback.special_by_id, fallback.id_to_bytes, fallback.bytes_to_id = {}, {}, {}, {}
+        fallback._load_raw_tekken(fallback.tekken_path)
+        with self.assertRaises(ValueError):
+            fallback.encode_chat([USER, CALLED, {"role": "tool", "tool_call_id": "call_abc", "content": "sun"}],
+                                 tools=[WEATHER])
+
+
+if __name__ == "__main__":
+    unittest.main()
