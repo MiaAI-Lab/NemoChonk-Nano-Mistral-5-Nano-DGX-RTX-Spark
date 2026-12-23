@@ -5,7 +5,8 @@
 #   make -j8                    # Build fatbin for BOTH sm_120a and sm_121a
 #   make -j8 TARGET=spark       # Build for DGX Spark (sm_121a) only
 #   make -j8 TARGET=pro6000     # Build for RTX PRO 6000 (sm_120a) only
-#   make test                   # Build and run GPU numerical parity + microbench suite
+#   make test                   # Run host tests, then GPU numerical parity + microbench suite
+#   make test-host              # Build and run the C++ host tests only (no CUDA or GPU needed)
 
 NVCC      ?= nvcc
 CXX       ?= g++
@@ -48,6 +49,8 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk
+
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
 
 all: $(ALL_BINS)
@@ -82,7 +85,13 @@ $(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(SHM_OBJ) $(ENGINE_
 $(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-test: $(BUILD_DIR)/test_kernels
+$(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
+
+test-host: $(HOST_TESTS)
+	@set -e; for t in $^; do echo "$$t"; ./$$t; done
+
+test: test-host $(BUILD_DIR)/test_kernels
 	./$(BUILD_DIR)/test_kernels
 
 clean:
@@ -90,4 +99,4 @@ clean:
 
 -include $(wildcard $(BUILD_DIR)/*.d)
 
-.PHONY: all test clean
+.PHONY: all test test-host clean
