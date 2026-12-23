@@ -17,6 +17,7 @@
 #   TRUNK_QUANT=mxfp8       bf16 | mxfp8 | mxfp4
 #   LM_HEAD_QUANT=mxfp8     bf16 | mxfp8
 #   MAX_SEQ_LEN=524288      Max context length
+#   NC_MAX_OUTPUT_TOKENS=8192  Optional HTTP default for chat and text completions
 #   MAX_SLOTS=8             Max concurrent sequence slots
 #   MTP_STEPS=3             MTP speculative draft steps
 #   HTTP_WORKERS=4          Number of HTTP/tokenizer worker processes

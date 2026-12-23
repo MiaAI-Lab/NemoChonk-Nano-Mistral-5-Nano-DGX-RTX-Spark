@@ -232,6 +232,23 @@ curl http://localhost:8888/v1/chat/completions \
 
 ---
 
+## Output limits
+
+Set `NC_MAX_OUTPUT_TOKENS=8192 ./start.sh` to change the default for both
+endpoints. When running `server/http_server.py` directly, `--max-output-tokens`
+overrides the environment. Without either setting, chat still defaults to
+2,048 tokens and text completions to 256.
+
+A request can override the default in either direction with `max_tokens`.
+Chat also accepts `max_completion_tokens` if `max_tokens` is absent or null.
+Use a positive integer. Invalid request limits return HTTP 400.
+
+When the output budget runs out, check for `"finish_reason": "length"` in
+the chat response, the last chat stream event before `[DONE]`, or the
+`/v1/completions` JSON response. A stop token on the last allowed token
+still counts as a natural stop. Discard partial automatic tool calls on
+`length`. Forced calls still require validation as described below.
+
 ## Required and named function calls
 
 Rebuild the engine and restart the HTTP server together. The official Tekken
