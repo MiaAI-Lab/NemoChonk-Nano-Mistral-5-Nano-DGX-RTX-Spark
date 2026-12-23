@@ -229,6 +229,171 @@ class ChatOptionsTest(unittest.TestCase):
             self.assertEqual(_parse_args([*base, "--model-name", "cli-name"]).model_name, "cli-name")
             self.assertEqual(_parse_args([*base, "--served-model-name", "vllm-alias"]).model_name, "vllm-alias")
 
+    def _raw_request(self, path, body_dict, tokenizer=None, engine=None, env_extra=None):
+        if tokenizer is None:
+            tokenizer = Mock()
+            tokenizer.eos_id = EOS
+            tokenizer.encode_chat.return_value = ([42], [])
+            tokenizer.forced_tool.return_value = None
+            tokenizer.decode_ids.return_value = "ok"
+        if engine is None:
+            engine = Mock()
+            engine.health.return_value = {"max_seq_len": 1048576}
+            engine.stream_tokens.return_value = [{"token": 0}, {"done": True, "generated_tokens": 1, "cached_tokens": 0}]
+        body = json.dumps(body_dict).encode()
+        request = (
+            f"POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        ).encode()
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(request + body)
+        reply = io.BytesIO()
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(engine, tokenizer, "test")
+        env = {"API_KEY": "", "NC_API_KEY": "", "NC_MAX_BODY_BYTES": "65536", **(env_extra or {})}
+        with patch.dict(os.environ, env), patch.object(handler, "log_message"):
+            handler(sock, ("127.0.0.1", 1), None)
+        sock.makefile.return_value = io.BytesIO(reply.getvalue())
+        with HTTPResponse(sock) as response:
+            response.begin()
+            raw = response.read()
+            parsed = json.loads(raw) if response.getheader("Content-Type") == "application/json" else raw
+            return response.status, parsed, tokenizer, engine
+
+    def test_chat_template_kwargs_reasoning_effort(self):
+        # omp payload: chat_template_kwargs with xhigh
+        status, _, tok, _ = self._raw_request(
+            "/v1/chat/completions",
+            {
+                "model": "test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "chat_template_kwargs": {"thinking": True, "enable_thinking": True, "reasoning_effort": "xhigh"},
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(tok.encode_chat.call_args.kwargs["reasoning_effort"], "xhigh")
+
+        # enable_thinking=False maps to reasoning_effort="none"
+        status, _, tok, _ = self._raw_request(
+            "/v1/chat/completions",
+            {
+                "model": "test",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(tok.encode_chat.call_args.kwargs["reasoning_effort"], "none")
+
+        # Default reasoning_effort remains "high" when omitted and env is unset
+        status, _, tok, _ = self._raw_request(
+            "/v1/chat/completions",
+            {"model": "test", "messages": [{"role": "user", "content": "Hello"}]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(tok.encode_chat.call_args.kwargs["reasoning_effort"], "high")
+
+        # NC_DEFAULT_REASONING_EFFORT and NC_DEFAULT_MAX_TOKENS override defaults when omitted
+        status, _, tok, eng = self._raw_request(
+            "/v1/chat/completions",
+            {"model": "test", "messages": [{"role": "user", "content": "Hello"}]},
+            env_extra={"NC_DEFAULT_REASONING_EFFORT": "max", "NC_DEFAULT_MAX_TOKENS": "8192"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(tok.encode_chat.call_args.kwargs["reasoning_effort"], "max")
+        self.assertEqual(eng.stream_tokens.call_args.args[0]["max_tokens"], 8192)
+
+    def test_stop_sequences_non_streaming_and_streaming(self):
+        status, _, payload = self.post(("one, two, ", "three, four, fi", "ve, six"), stop=["five"])
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "one, two, three, four, ")
+
+        status, _, payload = self.post(
+            ("one, two, ", "three, four, fi", "ve, six"),
+            stream=True,
+            stop="five",
+        )
+        self.assertEqual(status, 200)
+        data = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+        self.assertEqual(data.pop(), b"[DONE]")
+        chunks = [json.loads(item) for item in data]
+        text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        self.assertEqual(text, "one, two, three, four, ")
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+
+        # Keepalive mid-stop-sequence must not flush partial stop prefix
+        tok = Mock()
+        tok.eos_id = EOS
+        tok.forced_tool.return_value = None
+        tok.encode_chat.return_value = ([42], [])
+        tok.special_by_str = {}
+        tok.decode_ids.side_effect = lambda ids, skip_special=False: ["one, fi", "ve, six"][ids[0]]
+        eng = Mock()
+        eng.health.return_value = {"max_seq_len": 1048576}
+        eng.stream_tokens.return_value = [
+            {"token": 0},
+            {"keepalive": True},
+            {"token": 1},
+            {"done": True, "generated_tokens": 2, "cached_tokens": 0},
+        ]
+        status, raw, _, _ = self._raw_request(
+            "/v1/chat/completions",
+            {"model": "test", "messages": [{"role": "user", "content": "hi"}], "stream": True, "stop": "five"},
+            tokenizer=tok,
+            engine=eng,
+        )
+        self.assertEqual(status, 200)
+        data = [line[6:] for line in raw.splitlines() if line.startswith(b"data: ")]
+        self.assertEqual(data.pop(), b"[DONE]")
+        stream_text = "".join(json.loads(item)["choices"][0]["delta"].get("content", "") for item in data)
+        self.assertEqual(stream_text, "one, ")
+
+    def test_error_envelope_boundary_checks(self):
+        # Missing messages -> 400
+        status, data, _, _ = self._raw_request("/v1/chat/completions", {"model": "test", "max_tokens": 10})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["param"], "messages")
+
+        # Unknown model -> 404
+        status, data, _, _ = self._raw_request(
+            "/v1/chat/completions",
+            {"model": "nonexistent_model_xyz", "messages": [{"role": "user", "content": "Ping"}], "max_tokens": 10},
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(data["error"]["param"], "model")
+
+        # max_tokens > max_seq_len -> 400
+        status, data, _, _ = self._raw_request(
+            "/v1/chat/completions",
+            {"model": "test", "messages": [{"role": "user", "content": "Ping"}], "max_tokens": 100_000_000},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["param"], "max_tokens")
+
+        # Bool max_tokens -> 400
+        status, data, _, _ = self._raw_request(
+            "/v1/chat/completions",
+            {"model": "test", "messages": [{"role": "user", "content": "Ping"}], "max_tokens": True},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["param"], "max_tokens")
+
+        # Prompt length >= max_seq_len -> 400
+        tok = Mock()
+        tok.forced_tool.return_value = None
+        tok.encode_chat.return_value = ([1] * 128, [])
+        eng = Mock()
+        eng.health.return_value = {"max_seq_len": 128}
+        status, data, _, _ = self._raw_request(
+            "/v1/chat/completions",
+            {"model": "test", "messages": [{"role": "user", "content": "Too long"}], "max_tokens": 10},
+            tokenizer=tok,
+            engine=eng,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["code"], "context_length_exceeded")
+        self.assertEqual(eng.health.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

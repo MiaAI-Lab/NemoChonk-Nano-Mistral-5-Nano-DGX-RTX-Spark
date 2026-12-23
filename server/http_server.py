@@ -417,6 +417,8 @@ def make_handler(
     model_name: str,
     shm_ring: ShmImageRingClient | None = None,
 ):
+    cached_max_seq: list[int | None] = [None]
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
@@ -553,6 +555,65 @@ def make_handler(
             else:
                 self._send_json(404, {"error": "not found"})
 
+        def _resolve_reasoning_effort(self, body: dict[str, Any]) -> str:
+            ctk = body.get("chat_template_kwargs")
+            ctk_dict = ctk if isinstance(ctk, dict) else {}
+
+            top_effort = body.get("reasoning_effort")
+            ctk_effort = ctk_dict.get("reasoning_effort")
+            if isinstance(top_effort, str) and top_effort.strip():
+                return top_effort.strip()
+            if isinstance(ctk_effort, str) and ctk_effort.strip():
+                return ctk_effort.strip()
+            if ctk_dict.get("enable_thinking") is False or ctk_dict.get("thinking") is False:
+                return "none"
+            return os.environ.get("NC_DEFAULT_REASONING_EFFORT") or "high"
+
+        @staticmethod
+        def _normalize_stop_sequences(stop_val: Any) -> list[str]:
+            if isinstance(stop_val, str):
+                return [stop_val] if stop_val else []
+            if isinstance(stop_val, list):
+                return [s for s in stop_val if isinstance(s, str) and s]
+            return []
+
+        @staticmethod
+        def _truncate_at_stop(text: str, stop_seqs: list[str]) -> tuple[str, bool]:
+            earliest: int | None = None
+            for seq in stop_seqs:
+                idx = text.find(seq)
+                if idx != -1 and (earliest is None or idx < earliest):
+                    earliest = idx
+            if earliest is None:
+                return text, False
+            return text[:earliest], True
+
+        def _send_api_error(self, code: int, message: str, param: str, err_code: str) -> None:
+            self._send_json(
+                code,
+                {
+                    "error": {
+                        "message": message,
+                        "type": "invalid_request_error",
+                        "param": param,
+                        "code": err_code,
+                    }
+                },
+            )
+
+        @staticmethod
+        def _max_seq_len() -> int:
+            if cached_max_seq[0] is not None:
+                return cached_max_seq[0]
+            try:
+                h_max = client.health().get("max_seq_len")
+                if isinstance(h_max, int) and h_max > 0:
+                    cached_max_seq[0] = h_max
+                    return h_max
+            except Exception:
+                pass
+            return 1048576
+
         def _handle_chat(self, body: dict[str, Any]) -> None:
             constraint_err = _validate_chat_constraints(body)
             forced = None
@@ -576,8 +637,47 @@ def make_handler(
                 )
                 return
 
-            messages = body.get("messages", [])
-            effort = body.get("reasoning_effort", "high")
+            req_model = body.get("model")
+            if isinstance(req_model, str) and req_model and req_model != model_name:
+                self._send_api_error(
+                    404,
+                    f"Model '{req_model}' not found; available model: '{model_name}'.",
+                    "model",
+                    "model_not_found",
+                )
+                return
+
+            messages = body.get("messages")
+            if not isinstance(messages, list) or len(messages) == 0:
+                self._send_api_error(400, "'messages' must be a non-empty list.", "messages", "invalid_value")
+                return
+
+            max_toks_raw = body.get("max_tokens")
+            if max_toks_raw is None:
+                max_toks_raw = body.get("max_completion_tokens")
+            if max_toks_raw is None:
+                max_toks_raw = os.environ.get("NC_DEFAULT_MAX_TOKENS") or "2048"
+            if isinstance(max_toks_raw, bool):
+                self._send_api_error(400, f"Invalid max_tokens={max_toks_raw!r}.", "max_tokens", "invalid_value")
+                return
+            try:
+                max_toks_int = int(max_toks_raw)
+            except (TypeError, ValueError):
+                self._send_api_error(400, f"Invalid max_tokens={max_toks_raw!r}.", "max_tokens", "invalid_value")
+                return
+
+            max_seq = self._max_seq_len()
+            if max_toks_int <= 0 or max_toks_int > max_seq:
+                self._send_api_error(
+                    400,
+                    f"max_tokens={max_toks_int} is out of bounds [1, {max_seq}].",
+                    "max_tokens",
+                    "context_length_exceeded",
+                )
+                return
+
+            effort = self._resolve_reasoning_effort(body)
+            stop_seqs = self._normalize_stop_sequences(body.get("stop"))
             tools = body.get("tools")
             if forced and isinstance(body["tool_choice"], dict):
                 # Show only the eligible definition on a named request. The GPU
@@ -603,9 +703,15 @@ def make_handler(
                             tmp_img_paths.append(fpath)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
-                max_toks = body.get("max_tokens")
-                if max_toks is None:
-                    max_toks = body.get("max_completion_tokens", 2048)
+                max_toks = max_toks_int
+                if len(prompt_ids) >= max_seq:
+                    self._send_api_error(
+                        400,
+                        f"Prompt length {len(prompt_ids)} exceeds max_model_len={max_seq}.",
+                        "messages",
+                        "context_length_exceeded",
+                    )
+                    return
                 req: dict[str, Any] = {
                     "prompt_ids": prompt_ids,
                     "temperature": float(body.get("temperature", 1.0)),
@@ -641,6 +747,10 @@ def make_handler(
                     tc_streamer = _ToolCallStreamer()
                     utf8_pending: list[int] = []
                     sse_buf = bytearray()
+                    pending_stop_buf = ""
+                    max_stop_len = max((len(s) for s in stop_seqs), default=0)
+                    stopped_by_seq = False
+                    stream_gen_toks = 0
 
                     def _write_sse(payload_bytes: bytes | bytearray) -> bool:
                         try:
@@ -650,17 +760,35 @@ def make_handler(
                         except OSError:
                             return False
 
-                    def _emit_tc_deltas(deltas: list[dict[str, Any]]) -> None:
-                        if not deltas:
-                            return
-                        tc_chunk = {
+                    def _append_delta(delta: dict[str, Any]) -> None:
+                        chunk = {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_name,
-                            "choices": [{"index": 0, "delta": {"tool_calls": deltas}, "finish_reason": None}],
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                         }
-                        sse_buf.extend(f"data: {json.dumps(tc_chunk)}\n\n".encode("utf-8"))
+                        sse_buf.extend(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+
+                    def _emit_tc_deltas(deltas: list[dict[str, Any]]) -> None:
+                        if deltas:
+                            _append_delta({"tool_calls": deltas})
+
+                    def _write_end_chunk(reason: str, p_toks: int, c_toks: int, g_toks: int) -> bool:
+                        end_chunk = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
+                            "usage": {
+                                "prompt_tokens": p_toks,
+                                "completion_tokens": g_toks,
+                                "total_tokens": p_toks + g_toks,
+                                "prompt_tokens_details": {"cached_tokens": c_toks},
+                            },
+                        }
+                        return _write_sse(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
 
                     stream_closed = False
                     for ev in client.stream_tokens(req, keepalive_s=5.0):
@@ -678,6 +806,7 @@ def make_handler(
                             tok = int(ev["token"])
                             if tok == tokenizer.eos_id:
                                 continue
+                            stream_gen_toks += 1
                             if utf8_pending:
                                 utf8_pending.append(tok)
                                 piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
@@ -717,15 +846,28 @@ def make_handler(
                                         break
                                     sse_buf.clear()
                                 continue
-                            delta = {"reasoning": piece} if in_think else {"content": piece}
-                            chunk = {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                            }
-                            sse_buf += f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+                            if in_think:
+                                _append_delta({"reasoning": piece})
+                            elif stop_seqs:
+                                pending_stop_buf += piece
+                                truncated, hit_stop = self._truncate_at_stop(pending_stop_buf, stop_seqs)
+                                if hit_stop:
+                                    if truncated:
+                                        _append_delta({"content": truncated})
+                                    pending_stop_buf = ""
+                                    stopped_by_seq = True
+                                    if sse_buf:
+                                        if not _write_sse(sse_buf):
+                                            stream_closed = True
+                                        sse_buf.clear()
+                                    break
+                                safe_len = len(pending_stop_buf) - (max_stop_len - 1)
+                                if safe_len > 0:
+                                    emit_text = pending_stop_buf[:safe_len]
+                                    pending_stop_buf = pending_stop_buf[safe_len:]
+                                    _append_delta({"content": emit_text})
+                            else:
+                                _append_delta({"content": piece})
                             if ev.get("_flush"):
                                 if not _write_sse(sse_buf):
                                     stream_closed = True
@@ -738,16 +880,12 @@ def make_handler(
                                 if leftover:
                                     if tc_streamer.active:
                                         _emit_tc_deltas(tc_streamer.feed(leftover))
+                                    elif in_think:
+                                        _append_delta({"reasoning": leftover})
+                                    elif stop_seqs:
+                                        pending_stop_buf += leftover
                                     else:
-                                        delta = {"reasoning": leftover} if in_think else {"content": leftover}
-                                        rem_chunk = {
-                                            "id": req_id,
-                                            "object": "chat.completion.chunk",
-                                            "created": created,
-                                            "model": model_name,
-                                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                                        }
-                                        sse_buf += f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8")
+                                        _append_delta({"content": leftover})
                             finish_reason = "stop"
                             if tc_streamer.active:
                                 final_tc_deltas, leftover_content = tc_streamer.finish()
@@ -755,40 +893,27 @@ def make_handler(
                                 if tc_streamer.emitted_any:
                                     finish_reason = "tool_calls"
                                 elif leftover_content:
-                                    fb_chunk = {
-                                        "id": req_id,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model_name,
-                                        "choices": [
-                                            {"index": 0, "delta": {"content": leftover_content}, "finish_reason": None}
-                                        ],
-                                    }
-                                    sse_buf += f"data: {json.dumps(fb_chunk)}\n\n".encode("utf-8")
+                                    _append_delta({"content": leftover_content})
+                            if pending_stop_buf:
+                                truncated, _ = self._truncate_at_stop(pending_stop_buf, stop_seqs)
+                                pending_stop_buf = ""
+                                if truncated:
+                                    _append_delta({"content": truncated})
                             if sse_buf:
                                 if not _write_sse(sse_buf):
                                     stream_closed = True
                                     break
                                 sse_buf.clear()
 
-                            p_toks = ev.get("prompt_tokens", len(prompt_ids))
-                            c_toks = ev.get("cached_tokens", 0)
-                            g_toks = ev.get("generated_tokens", 0)
-                            end_chunk = {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                                "usage": {
-                                    "prompt_tokens": p_toks,
-                                    "completion_tokens": g_toks,
-                                    "total_tokens": p_toks + g_toks,
-                                    "prompt_tokens_details": {"cached_tokens": c_toks},
-                                },
-                            }
-                            if not _write_sse(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")):
+                            if not _write_end_chunk(
+                                finish_reason,
+                                ev.get("prompt_tokens", len(prompt_ids)),
+                                ev.get("cached_tokens", 0),
+                                ev.get("generated_tokens", 0),
+                            ):
                                 stream_closed = True
+                    if stopped_by_seq and not stream_closed:
+                        _write_end_chunk("stop", len(prompt_ids), 0, stream_gen_toks)
                     if stream_closed:
                         return
                     return
@@ -818,6 +943,8 @@ def make_handler(
                 else:
                     text = tokenizer.decode_ids(gen_ids, skip_special=False)
                     reasoning, content, tool_calls = split_reasoning_and_tools(text)
+                    if stop_seqs and content:
+                        content, _ = self._truncate_at_stop(content, stop_seqs)
                 msg: dict[str, Any] = {"role": "assistant", "content": content}
                 if reasoning is not None:
                     msg["reasoning"] = reasoning
