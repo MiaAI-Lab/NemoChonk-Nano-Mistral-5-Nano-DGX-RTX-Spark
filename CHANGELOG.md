@@ -2,6 +2,11 @@
 
 All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
 
+## Unreleased
+
+### Added
+- **Longer copy drafts:** with one decoding session, a 12-token suffix match that follows a fully accepted copy now drafts 7 tokens instead of 3 (`NC_LONG_COPY`, `0` = previous behavior). The recurrent rollback buffers grow by about 26 MiB per slot, also when it is off. The long-context DSA scorer runs once per 4 rows of a lane, so 8-row steps stay on the Tensor Core path.
+
 ## v1.03 — 2026-12-23
 
 ### Added

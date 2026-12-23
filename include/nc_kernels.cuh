@@ -375,13 +375,13 @@ struct GdpRingLaneBatch {
     int num_lanes;
     int row0[MAX_LANES];
     int rows[MAX_LANES];
-    int committed_buf[MAX_LANES];      // 0..4 (for conv_ring)
+    int committed_buf[MAX_LANES];      // index into conv_ring
     int write_ring[MAX_LANES];         // 1 = speculative (anchor after t=0 + B1 replay t=1..T-1); 0 = in-place
-    int pending_tau[MAX_LANES];        // 0..3 accepted spec rows pending replay from read_bank before t=0
+    int pending_tau[MAX_LANES];        // accepted spec rows pending replay from read_bank before t=0
     int read_bank[MAX_LANES];          // 0 or 1 (write_bank = read_bank ^ 1)
-    __nv_bfloat16* conv_ring[MAX_LANES];  // [5, 32, CONV_LAYER_ELEMS]
+    __nv_bfloat16* conv_ring[MAX_LANES];  // [GDP_RING_SLOTS, 32, CONV_LAYER_ELEMS]
     float*         ssm_anchor[MAX_LANES]; // [32, SSM_LAYER_ELEMS] (1 canonical slab/slot)
-    float*         ssm_replay[MAX_LANES]; // [2, 3, 32, SSM_REPLAY_LAYER_FLOATS] (2 ping-pong B1 banks)
+    float*         ssm_replay[MAX_LANES]; // [2, GDP_SPEC_MAX, 32, SSM_REPLAY_LAYER_FLOATS] (2 ping-pong B1 banks)
 };
 
 // Flush pending_tau (1..3) B1 replay records across all 32 GDP layers into canonical ssm_anchor!
@@ -815,14 +815,14 @@ void launch_spec_verify_token_dev(
 
 // Zero-sync GPU helpers for multi-step MTP drafting & ragged verify packing (< 1 us!)
 void launch_gather_draft_tokens(
-    const int32_t* d_verify_window, // [max_slots * 4]
+    const int32_t* d_verify_window, // [max_slots * WIN_STRIDE]
     const int32_t* d_slot_offsets,  // [B_d]: index into d_verify_window
     int32_t* d_tokens_out,          // [B_d]
     int B_d,
     cudaStream_t stream);
 
 void launch_pack_verify_tokens(
-    const int32_t* d_verify_window, // [max_slots * 4]
+    const int32_t* d_verify_window, // [max_slots * WIN_STRIDE]
     const int32_t* d_pack_map,      // [total_rows]: index into d_verify_window
     int32_t* d_tokens_out,          // [total_rows]
     int total_rows,
@@ -871,7 +871,7 @@ struct ParallelVerifyScratch {
 
 struct ParallelVerifyLaneDesc {
     int32_t  row0;
-    int32_t  k;           // 0..3 drafted tokens (lane owns rows row0 .. row0 + k)
+    int32_t  k;           // 0..3 drafted tokens, up to LONG_COPY_MAX copied (lane owns rows row0 .. row0 + k)
     int32_t  prop_mode;   // 0=greedy/standalone, 1=Dirac copy (q=delta_c), 2=Sparse proposal
     int32_t  prop_base;   // base proposal slot in SparseDraftArena (prop_base + 0..k-1)
     int32_t  win_base;    // base index in d_verify_window (draft tokens at win_base + 1..k)

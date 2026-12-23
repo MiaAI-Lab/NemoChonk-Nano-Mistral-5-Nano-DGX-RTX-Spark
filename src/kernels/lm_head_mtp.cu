@@ -2213,13 +2213,14 @@ __global__ void pv_k3_block_verify_kernel(
     int lane = tid & 31;
 
     ParallelVerifyLaneDesc ld = ldescs[b];
-    int k = ld.k; // 0..3
+    int k = ld.k; // 0..3 sparse, up to LONG_COPY_MAX copied
+    constexpr int ROWS = LONG_COPY_MAX + 1;
 
-    __shared__ float   s_gmax[4];
-    __shared__ int32_t s_argmax[4];
-    __shared__ double  s_zin[4];
-    __shared__ double  s_zout[4];
-    __shared__ int32_t s_out_id[4];
+    __shared__ float   s_gmax[ROWS];
+    __shared__ int32_t s_argmax[ROWS];
+    __shared__ double  s_zin[ROWS];
+    __shared__ double  s_zout[ROWS];
+    __shared__ int32_t s_out_id[ROWS];
 
     __shared__ float   s_twv[2];
     __shared__ int32_t s_twi[2];
@@ -2328,9 +2329,9 @@ __global__ void pv_k3_block_verify_kernel(
     double inv_T    = 1.0 / static_cast<double>(ld.temperature);
     double log_minp = (ld.min_p > 0.0f) ? (static_cast<double>(ld.temperature) * log(static_cast<double>(ld.min_p))) : -1e300;
 
-    __shared__ double  s_w[4];
-    __shared__ double  s_din[3];
-    __shared__ double  s_dout[3];
+    __shared__ double  s_w[ROWS];
+    __shared__ double  s_din[LONG_COPY_MAX];
+    __shared__ double  s_dout[LONG_COPY_MAX];
     __shared__ double  s_red[8];
     __shared__ int32_t s_tau;
     __shared__ int32_t s_need_inside;
