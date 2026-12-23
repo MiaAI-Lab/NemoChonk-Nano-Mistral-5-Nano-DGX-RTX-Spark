@@ -98,6 +98,12 @@ def preprocess_pixtral_fallback(
     return new_h, new_w, bytes(out)
 
 
+def new_call_id() -> str:
+    """An id for a call the model wrote without `[CALL_ID]`. Clients key tool results by id across the whole
+    conversation, so numbering calls from 0 in each reply gave every reply's first call the same id."""
+    return f"call_{uuid.uuid4().hex[:24]}"
+
+
 def pair_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Give every tool call a result before the conversation moves on, as mistral_common requires.
 
@@ -470,7 +476,7 @@ class TekkenTokenizer:
                 args_out = args_str or "{}"
             tool_calls.append(
                 {
-                    "id": text(seg["id"]) or f"call_{ci}",
+                    "id": text(seg["id"]) or new_call_id(),
                     "type": "function",
                     "function": {"name": name, "arguments": args_out},
                 }
@@ -602,7 +608,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                 if not seg or "[ARGS]" not in seg:
                     continue
                 head, args_raw = seg.split("[ARGS]", 1)
-                call_id = f"call_{ci}"
+                call_id = new_call_id()
                 if "[CALL_ID]" in head:
                     name_part, id_part = head.split("[CALL_ID]", 1)
                     name = name_part.strip()
@@ -642,7 +648,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                             args = json.dumps(args)
                         tool_calls.append(
                             {
-                                "id": call.get("id", f"call_{ci}"),
+                                "id": call.get("id") or new_call_id(),
                                 "type": "function",
                                 "function": {
                                     "name": call.get("name", ""),

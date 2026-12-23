@@ -23,7 +23,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
-from tekken_tokenizer import TekkenTokenizer, split_reasoning_and_tools
+from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools
 
 
 class ShmImageRingClient:
@@ -221,7 +221,7 @@ class _ToolCallStreamer:
         return deltas
 
     def _emit_header_and_tail(self, head: str, tail: str) -> list[dict[str, Any]]:
-        call_id = f"call_{self.index}"
+        call_id = new_call_id()
         if "[CALL_ID]" in head:
             name_part, id_part = head.split("[CALL_ID]", 1)
             name = name_part.strip()
