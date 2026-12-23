@@ -4409,9 +4409,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.req.prompt_ids.begin() + pos + cur_len);
                 sess.prefill_pos += cur_len;
 
+                bool at_turn_boundary = (sess.prefill_pos < prompt_len &&
+                                         sess.prefill_pos >= 256 &&
+                                         sess.req.prompt_ids[sess.prefill_pos - 1] == 3 /* Tekken v15 [INST] */);
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
-                    (sess.prefill_pos + chunk_sz >= prompt_len) &&
-                    (sess.prefill_pos % KV_PAGE_TOKENS == 0))
+                    (at_turn_boundary ||
+                     ((sess.prefill_pos + chunk_sz >= prompt_len) &&
+                      (sess.prefill_pos % KV_PAGE_TOKENS == 0))))
                 {
                     bool straddles_img = false;
                     std::vector<ImageSpanKey> pfx_spans;
@@ -4748,6 +4752,22 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 : weights_.rt.max_batch_tokens;
             int pos     = sess.prefill_pos;
             int cur_len = std::min(chunk_sz, prompt_len - pos);
+
+            // Split prefill chunk cleanly right after the last Tekken [INST] (id=3) boundary
+            // so system-prompt and multi-turn prefixes get an exact hybrid GDP checkpoint.
+            if (paged_kv_enabled_ && cur_len > 1 && pos + cur_len <= prompt_len) {
+                int scan_hi = std::min(pos + cur_len - 1, prompt_len - 2);
+                int scan_lo = std::max(pos, 255);
+                for (int k = scan_hi; k >= scan_lo; --k) {
+                    if (sess.req.prompt_ids[k] == 3) {
+                        int split_pos = k + 1;
+                        if (split_pos > pos && split_pos < pos + cur_len) {
+                            cur_len = split_pos - pos;
+                        }
+                        break;
+                    }
+                }
+            }
 
             if (cur_len > 0) {
                 set_moe_prefill_allow_persist_l2(cnt_decoding == 0);
