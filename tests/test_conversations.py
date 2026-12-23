@@ -261,6 +261,102 @@ class ConversationsTest(unittest.TestCase):
             fallback.encode_chat([USER, CALLED, {"role": "tool", "tool_call_id": "call_abc", "content": "sun"}],
                                  tools=[WEATHER])
 
+    def test_tool_call_ids_differ_between_replies(self):
+        call = self.ids('[TOOL_CALLS]get_weather[ARGS]{"city": "Athens"}</s>')
+        for stream in (False, True):
+            seen = []
+            for _ in range(2):
+                status, payload, _ = self.post(call, messages=[USER], tools=[WEATHER], stream=stream)
+                self.assertEqual(status, 200, payload[:200])
+                if stream:
+                    ids = [tc["id"] for e in self.events(payload) if e != "[DONE]"
+                           for c in json.loads(e).get("choices", []) for tc in c["delta"].get("tool_calls") or []
+                           if tc.get("id")]
+                else:
+                    ids = [tc["id"] for tc in json.loads(payload)["choices"][0]["message"]["tool_calls"]]
+                self.assertEqual(len(ids), 1, payload[:300])
+                seen += ids
+            self.assertNotEqual(seen[0], seen[1], f"stream={stream}")
+            self.assertTrue(all(i.startswith("call_") and len(i) == 29 for i in seen), seen)
+
+    def test_tool_choice_none_keeps_the_tools_and_ends_at_a_call(self):
+        out = self.ids('Here you go.[TOOL_CALLS]get_weather[ARGS]{"city": "Athens"}</s>')
+        stop = self.tok.special_id("[TOOL_CALLS]")
+        for stream in (False, True):
+            # the fake engine replays every id; the real one stops at the stop id, so cut the replay there
+            status, payload, _ = self.post(out[:out.index(stop) + 1], messages=[USER], tools=[WEATHER],
+                                           tool_choice="none", stream=stream)
+            self.assertEqual(status, 200, payload[:200])
+            self.assertIn("[AVAILABLE_TOOLS]", self.prompt())
+            self.assertIn(stop, self.engine.requests[-1]["stop_ids"])
+            if stream:
+                content, _, args, finish = self.streamed(payload)
+            else:
+                choice = json.loads(payload)["choices"][0]
+                content, finish = choice["message"]["content"], choice["finish_reason"]
+                args = choice["message"].get("tool_calls") or {}
+            self.assertEqual((content, args, finish), ("Here you go.", {}, "stop"), f"stream={stream}")
+
+    def test_continue_a_reply_with_closed_reasoning(self):
+        # the gateway's thinking guard sends this shape (mini-llm-gateway turn.go closeWith)
+        partial = {"role": "assistant", "content": "<think>\nIt is sunny.\nI will answer now.\n</think>\n\n"}
+        for flag in ({"continue_final_message": True, "add_generation_prompt": False}, {"add_generation_prompt": False}):
+            for stream in (False, True):
+                status, payload, _ = self.post(self.ids("Sunny.</s>"), messages=[USER, partial], stream=stream, **flag)
+                self.assertEqual(status, 200, payload[:200])
+                self.assertTrue(self.prompt().endswith("[THINK]It is sunny.\nI will answer now.[/THINK]"),
+                                repr(self.prompt()[-80:]))
+                if stream:
+                    content, reasoning, _, finish = self.streamed(payload)
+                else:
+                    msg = json.loads(payload)["choices"][0]["message"]
+                    content, reasoning, finish = msg["content"], msg.get("reasoning") or "", "stop"
+                self.assertEqual((content, reasoning, finish), ("Sunny.", "", "stop"), f"{flag} stream={stream}")
+
+    def test_continue_a_reply_inside_its_reasoning(self):
+        partial = {"role": "assistant", "content": "<think>\nLet me check"}
+        out = self.ids(" the sky.[/THINK]Sunny.</s>")
+        for stream in (False, True):
+            status, payload, _ = self.post(out, messages=[USER, partial], continue_final_message=True, stream=stream,
+                                           thinking_budget=1000)
+            self.assertEqual(status, 200, payload[:200])
+            self.assertTrue(self.prompt().endswith("[THINK]Let me check"), repr(self.prompt()[-60:]))
+            if stream:
+                content, reasoning, _, _ = self.streamed(payload)
+                usage = json.loads([e for e in self.events(payload) if e != "[DONE]"][-1])["usage"]
+            else:
+                d = json.loads(payload)
+                content, reasoning, usage = d["choices"][0]["message"]["content"], d["choices"][0]["message"]["reasoning"], d["usage"]
+            self.assertEqual((content, reasoning.strip()), ("Sunny.", "the sky."), f"stream={stream}")
+            self.assertGreater(usage["completion_tokens_details"]["reasoning_tokens"], 0)
+
+    def test_without_the_flag_a_final_assistant_message_is_history(self):
+        status, _, _ = self.post(self.ok, messages=[USER, {"role": "assistant", "content": "Earlier."},
+                                                    {"role": "user", "content": "And now?"}])
+        self.assertEqual(status, 200)
+        self.assertIn("Earlier.</s>", self.prompt())
+
+
+class UnknownPathTest(unittest.TestCase):
+    def test_post_to_an_unknown_path_is_404_without_reading_the_body(self):
+        # swap layers probe POST /internal/persist with an empty body and treat 404 as "nothing to persist"
+        engine = Mock()
+        for body in (b"", b"not json"):
+            request = (b"POST /internal/persist HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
+                       % len(body)) + body
+            sock = Mock()
+            sock.makefile.return_value = io.BytesIO(request)
+            reply = io.BytesIO()
+            sock.sendall.side_effect = reply.write
+            handler = make_handler(engine, Mock(), "test")
+            with patch.dict(os.environ, {"API_KEY": "", "NC_API_KEY": ""}), patch.object(handler, "log_message"):
+                handler(sock, ("127.0.0.1", 1), None)
+            sock.makefile.return_value = io.BytesIO(reply.getvalue())
+            with HTTPResponse(sock) as response:
+                response.begin()
+                self.assertEqual(response.status, 404, body)
+            engine.stream_tokens.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
