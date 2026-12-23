@@ -12,6 +12,7 @@
 
 #include "nc_config.h"
 #include "nc_kernels.cuh"
+#include "nc_tool_choice.h"
 #include "nc_types.h"
 #include "nc_vision.h"
 
@@ -69,6 +70,7 @@ struct SpecLane {
 };
 
 struct ConcurrentRequest {
+    ToolHeader tool_header;
     std::vector<int> prompt_ids;
     std::vector<int> prediction_ids; // Optional OpenAI "prediction" tokens for instant copy-drafting!
     std::vector<ImageInput> images;
