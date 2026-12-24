@@ -172,7 +172,13 @@ def _extract_prediction_text(pred: Any) -> str:
 
 
 def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
-    """Validate response format before encoding the tool constraints."""
+    """Validate chat options before encoding the tool constraints."""
+    kwargs = body.get("chat_template_kwargs")
+    if kwargs is not None:
+        if not isinstance(kwargs, dict):
+            return "chat_template_kwargs", "Expected an object for chat_template_kwargs."
+        if "enable_thinking" in kwargs and not isinstance(kwargs["enable_thinking"], bool):
+            return "chat_template_kwargs.enable_thinking", "Expected a boolean for enable_thinking."
     if "response_format" in body and body["response_format"] is not None:
         rf = body["response_format"]
         if not isinstance(rf, dict):
@@ -561,6 +567,19 @@ def make_handler(
                     forced = tokenizer.forced_tool(body.get("tool_choice"), body.get("tools"))
                 except ValueError as exc:
                     constraint_err = ("tool_choice", str(exc))
+            effort = body.get("reasoning_effort", "high")
+            suffix = []
+            # Forced calls already start with a constrained tool header. For ordinary
+            # chat, prime the assistant with an empty thinking block before decoding.
+            if constraint_err is None and not forced:
+                disable = isinstance(effort, str) and effort.strip().lower() == "none"
+                if disable or (body.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
+                    try:
+                        suffix = tokenizer.empty_thinking_block()
+                        effort = "low"
+                    except ValueError as exc:
+                        param = "reasoning_effort" if disable else "chat_template_kwargs.enable_thinking"
+                        constraint_err = (param, str(exc))
             if constraint_err is not None:
                 param, msg = constraint_err
                 self._send_json(
@@ -577,7 +596,6 @@ def make_handler(
                 return
 
             messages = body.get("messages", [])
-            effort = body.get("reasoning_effort", "high")
             tools = body.get("tools")
             if forced and isinstance(body["tool_choice"], dict):
                 # Show only the eligible definition on a named request. The GPU
@@ -590,6 +608,7 @@ def make_handler(
             shm_gens: list[int] = []
             try:
                 prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools)
+                prompt_ids.extend(suffix)
                 img_descs: list[dict[str, Any]] = []
                 if images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None

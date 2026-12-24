@@ -156,6 +156,19 @@ class TekkenTokenizer:
             return self._encode_chat_mistral_common(messages, reasoning_effort, tools)
         return self._encode_chat_fallback(messages)
 
+    def empty_thinking_block(self) -> list[int]:
+        """Prefill a completed, empty v15 reasoning block at the assistant boundary."""
+        if self._mc_tok is None:
+            raise ValueError("Direct answers require the official Tekken v15 tokenizer.")
+        try:
+            special = self._mc_tok.instruct_tokenizer.tokenizer.get_special_token
+            ids = [special("[THINK]"), special("[/THINK]")]
+        except (ValueError, KeyError, AttributeError) as exc:
+            raise ValueError("Tokenizer lacks the Tekken v15 thinking markers.") from exc
+        if ids[0] == ids[1] or any(type(i) is not int or i < 0 for i in ids):
+            raise ValueError("Invalid Tekken v15 thinking markers.")
+        return ids
+
     def _encode_chat_mistral_common(
         self,
         messages: list[dict[str, Any]],
@@ -243,7 +256,7 @@ class TekkenTokenizer:
         if tools:
             req_kwargs["tools"] = tools
 
-        # Map OpenAI reasoning_effort values ("none", "medium", "xhigh", etc.) to Tekken v15's ['low', 'high', 'max']
+        # The HTTP handler handles "none" separately. Tekken only supports low, high and max.
         eff_map = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
         norm_effort = eff_map.get(str(reasoning_effort).lower()) if reasoning_effort else None
 

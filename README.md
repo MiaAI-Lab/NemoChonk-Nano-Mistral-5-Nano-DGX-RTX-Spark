@@ -232,6 +232,24 @@ curl http://localhost:8888/v1/chat/completions \
 
 ---
 
+## Direct answers (experimental)
+
+On `/v1/chat/completions`, pass either `"reasoning_effort": "none"` or
+`"chat_template_kwargs": {"enable_thinking": false}`. Either setting requests
+a direct answer, even if the other field requests thinking. Omit both to
+keep the default (high). Low, high and max are the native effort levels.
+
+For ordinary chat and automatic tools, the server encodes low effort and
+prefills the two native Tekken v15 tokens `[THINK][/THINK]` at the start of
+the assistant reply. These count as prompt tokens. Required and named tool
+calls keep their existing constrained headers. This requires the official
+tokenizer and only changes the HTTP service. No CUDA rebuild is needed.
+
+This is a prompt hint. The model can still generate a new reasoning block,
+show its work in the answer or lose accuracy. The server keeps any generated
+reasoning visible to the client. Previously, `"none"` fell back to high,
+including for clients that send it automatically on background requests.
+
 ## Required and named function calls
 
 Rebuild the engine and restart the HTTP server together. The official Tekken
