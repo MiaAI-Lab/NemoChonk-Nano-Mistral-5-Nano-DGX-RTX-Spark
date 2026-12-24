@@ -221,7 +221,7 @@ class _ToolCallStreamer:
         return deltas
 
     def _emit_header_and_tail(self, head: str, tail: str) -> list[dict[str, Any]]:
-        call_id = f"call_{self.index}"
+        call_id = f"call_{uuid.uuid4().hex[:24]}"
         if "[CALL_ID]" in head:
             name_part, id_part = head.split("[CALL_ID]", 1)
             name = name_part.strip()

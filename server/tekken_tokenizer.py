@@ -489,7 +489,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                 if not seg or "[ARGS]" not in seg:
                     continue
                 head, args_raw = seg.split("[ARGS]", 1)
-                call_id = f"call_{ci}"
+                call_id = f"call_{uuid.uuid4().hex[:24]}"
                 if "[CALL_ID]" in head:
                     name_part, id_part = head.split("[CALL_ID]", 1)
                     name = name_part.strip()
@@ -529,7 +529,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                             args = json.dumps(args)
                         tool_calls.append(
                             {
-                                "id": call.get("id", f"call_{ci}"),
+                                "id": call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
                                 "type": "function",
                                 "function": {
                                     "name": call.get("name", ""),
