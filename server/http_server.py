@@ -634,6 +634,10 @@ def make_handler(
                     "seed": int(body.get("seed", int(time.time() * 1000) & 0xFFFFFFFF)),
                     "stop_ids": [tokenizer.eos_id],
                 }
+                # Only the HTTP-added suffix disappears when chat history is re-encoded.
+                # Never trust a caller-supplied cache boundary or infer one from text.
+                if suffix and not images and os.environ.get("NC_DIRECT_PREFIX_CACHE", "1") != "0":
+                    req["cache_before_suffix"] = len(suffix)
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)

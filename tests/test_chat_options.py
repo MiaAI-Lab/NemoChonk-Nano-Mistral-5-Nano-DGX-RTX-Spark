@@ -23,12 +23,13 @@ MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID,
 
 
 class ChatOptionsTest(unittest.TestCase):
-    def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, **options):
+    def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, image=False, **options):
         self.engine = Mock()
         # Use the real forced-tool logic without loading the model vocabulary.
         self.tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
         self.tokenizer.eos_id = EOS
-        self.tokenizer.encode_chat = Mock(return_value=([42], []))
+        images = [(1, 1, bytes(12))] if image else []
+        self.tokenizer.encode_chat = Mock(return_value=([42], images))
         self.tokenizer._mc_tok = None if fallback else Mock()
         if not fallback:
             native = self.tokenizer._mc_tok.instruct_tokenizer.tokenizer
@@ -52,7 +53,10 @@ class ChatOptionsTest(unittest.TestCase):
         sock.makefile.return_value = io.BytesIO(request + body)
         reply = io.BytesIO()
         sock.sendall.side_effect = reply.write
-        handler = make_handler(self.engine, self.tokenizer, "test")
+        ring = Mock() if image else None
+        if ring:
+            ring.publish_images.return_value = ([{"height": 1, "width": 1}], [0], [1])
+        handler = make_handler(self.engine, self.tokenizer, "test", shm_ring=ring)
         env = {"API_KEY": "", "NC_API_KEY": "", "NC_MAX_BODY_BYTES": "65536"}
         with patch.dict(os.environ, env), patch.object(handler, "log_message"):
             handler(sock, ("127.0.0.1", 1), None)
@@ -74,6 +78,7 @@ class ChatOptionsTest(unittest.TestCase):
                 self.tokenizer.encode_chat.assert_not_called()
                 self.engine.stream_tokens.assert_not_called()
 
+    @patch.dict(os.environ, NC_DIRECT_PREFIX_CACHE="1")
     def test_direct_answers_prefill_once_before_json_or_stream(self):
         for stream in (False, True):
             for options in ({"reasoning_effort": "none"},
@@ -87,6 +92,7 @@ class ChatOptionsTest(unittest.TestCase):
                     self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs["reasoning_effort"], "low")
                     req = self.engine.stream_tokens.call_args.args[0]
                     self.assertEqual(req["prompt_ids"], [42, THINK, END_THINK])
+                    self.assertEqual(req["cache_before_suffix"], 2)
                     self.assertEqual(req["max_tokens"], 7)
                     self.assertNotIn(b"[THINK]", data)
                     self.assertIn(b'"ok"', data)
@@ -99,6 +105,7 @@ class ChatOptionsTest(unittest.TestCase):
             status, _, data = self.post((THINK, "work", END_THINK, "ok"), **options)
             self.assertEqual(status, 200)
             self.assertEqual(self.engine.stream_tokens.call_args.args[0]["prompt_ids"], [42])
+            self.assertNotIn("cache_before_suffix", self.engine.stream_tokens.call_args.args[0])
             self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs["reasoning_effort"],
                              options.get("reasoning_effort", "high"))
             self.assertEqual(json.loads(data)["choices"][0]["message"]["reasoning"], "work")
@@ -107,6 +114,27 @@ class ChatOptionsTest(unittest.TestCase):
             status, _, _ = self.post(pieces, tools=TOOLS, tool_choice=choice, reasoning_effort="none")
             self.assertEqual(status, 200)
             self.assertEqual(self.engine.stream_tokens.call_args.args[0]["prompt_ids"], [42])
+            self.assertNotIn("cache_before_suffix", self.engine.stream_tokens.call_args.args[0])
+
+    def test_cache_hint_is_internal_and_optional(self):
+        status, _, _ = self.post(reasoning_effort="low", cache_before_suffix=2)
+        self.assertEqual(status, 200)
+        self.assertNotIn("cache_before_suffix", self.engine.stream_tokens.call_args.args[0])
+        with patch.dict(os.environ, NC_DIRECT_PREFIX_CACHE="0"):
+            status, _, _ = self.post(reasoning_effort="none")
+        self.assertEqual(status, 200)
+        req = self.engine.stream_tokens.call_args.args[0]
+        self.assertEqual(req["prompt_ids"], [42, THINK, END_THINK])
+        self.assertNotIn("cache_before_suffix", req)
+
+    @patch.dict(os.environ, NC_DIRECT_PREFIX_CACHE="1")
+    def test_image_prompt_has_no_cache_hint(self):
+        status, _, _ = self.post(image=True, reasoning_effort="none")
+        self.assertEqual(status, 200)
+        req = self.engine.stream_tokens.call_args.args[0]
+        self.assertIn("images", req)
+        self.assertEqual(req["prompt_ids"], [42, THINK, END_THINK])
+        self.assertNotIn("cache_before_suffix", req)
 
     def test_invalid_thinking_options(self):
         self.assert_rejected("chat_template_kwargs", [], tools=None)

@@ -490,6 +490,12 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                 creq.prompt_ids     = extract_json_int_array(req, "prompt_ids");
                 creq.prediction_ids = extract_json_int_array(req, "prediction_ids");
                 creq.images         = extract_json_images(req, shm_ring);
+                // Internal hint from the direct-answer handler. Only a two-token
+                // suffix on a nonempty text prefix is currently supported.
+                if (!forced && creq.images.empty() && creq.prompt_ids.size() > 2 &&
+                    extract_json_num(req, "cache_before_suffix", 0) == 2) {
+                    creq.cache_before_suffix = 2;
+                }
                 creq.params.temperature = static_cast<float>(extract_json_num(req, "temperature", 1.0));
                 creq.params.top_p       = static_cast<float>(extract_json_num(req, "top_p", 1.0));
                 creq.params.min_p       = static_cast<float>(extract_json_num(req, "min_p", 0.005));

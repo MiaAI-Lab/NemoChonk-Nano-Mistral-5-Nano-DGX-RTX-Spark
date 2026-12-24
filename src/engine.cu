@@ -3786,6 +3786,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::chrono::steady_clock::time_point t_prefill_start;
         std::chrono::steady_clock::time_point t_decode_start;
         int prefill_pos = 0;
+        int stable_prompt_end = 0;  // Optional real checkpoint before transient assistant tokens.
         int32_t cur_tok = 0;
         uint64_t rng_step = 42;
         bool prefill_done = false;
@@ -3919,7 +3920,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         release_session_vision_bufs(s, sess);
 
         // Save end-of-generation hybrid checkpoint so multi-turn/completion continuations get ~99.9% cache hit!
-        if (sess.prefill_done && sess.d_mtp_hidden &&
+        // Direct chat spends its two usual cache entries on the stable prefix
+        // and the exact prompt. Its generated tail includes a transient suffix
+        // and cannot match re-encoded history.
+        if (!sess.stable_prompt_end && sess.prefill_done && sess.d_mtp_hidden &&
             static_cast<int>(sess.committed_tokens.size()) == st.cur_pos &&
             st.cur_pos > sess.stats.prompt_tokens)
         {
@@ -4116,6 +4120,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess->sw_ema[0] = 0.56f; sess->sw_ema[1] = 0.33f; sess->sw_ema[2] = 0.20f;
                 }
                 sess->stats.prompt_tokens = static_cast<int>(sess->req.prompt_ids.size());
+                if (paged_kv_enabled_ && sess->req.cache_before_suffix == 2 &&
+                    sess->stats.prompt_tokens > 2 && sess->req.images.empty()) {
+                    sess->stable_prompt_end = sess->stats.prompt_tokens - 2;
+                }
                 sess->t_prefill_start = std::chrono::steady_clock::now();
 
                 sess->d_mtp_hidden   = scratch_.slot_mtp_hidden   + static_cast<size_t>(chosen_slot) * weights_.cfg.dim;
@@ -4410,8 +4418,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 sess.prefill_pos += cur_len;
 
                 if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
-                    (sess.prefill_pos + chunk_sz >= prompt_len) &&
-                    (sess.prefill_pos % KV_PAGE_TOKENS == 0))
+                    (sess.prefill_pos == sess.stable_prompt_end ||
+                     (sess.prefill_pos + chunk_sz >= prompt_len &&
+                      sess.prefill_pos % KV_PAGE_TOKENS == 0)))
                 {
                     bool straddles_img = false;
                     std::vector<ImageSpanKey> pfx_spans;
@@ -4536,6 +4545,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
                 int pos = sess.prefill_pos;
                 int rem = prompt_len - pos;
+                // Packed lanes finish in a single pass. Do not cross a pending checkpoint.
+                if (pos < sess.stable_prompt_end) continue;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;
@@ -4748,6 +4759,11 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 : weights_.rt.max_batch_tokens;
             int pos     = sess.prefill_pos;
             int cur_len = std::min(chunk_sz, prompt_len - pos);
+            // A hybrid checkpoint must capture the real recurrent state at this
+            // position. Never trim the key on a state computed past the boundary.
+            if (pos < sess.stable_prompt_end) {
+                cur_len = std::min(cur_len, sess.stable_prompt_end - pos);
+            }
 
             if (cur_len > 0) {
                 set_moe_prefill_allow_persist_l2(cnt_decoding == 0);
