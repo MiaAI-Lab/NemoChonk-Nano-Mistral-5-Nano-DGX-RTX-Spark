@@ -156,6 +156,19 @@ class TekkenTokenizer:
             return self._encode_chat_mistral_common(messages, reasoning_effort, tools)
         return self._encode_chat_fallback(messages)
 
+    def empty_thinking_block(self) -> list[int]:
+        """Return the Tekken v15 `[THINK][/THINK]` token pair to prime a direct answer."""
+        if self._mc_tok is None:
+            raise ValueError("Disabling thinking requires the official Tekken v15 tokenizer.")
+        try:
+            special = self._mc_tok.instruct_tokenizer.tokenizer.get_special_token
+            ids = [special("[THINK]"), special("[/THINK]")]
+        except (ValueError, KeyError, AttributeError) as exc:
+            raise ValueError("Tokenizer lacks Tekken v15 thinking markers.") from exc
+        if ids[0] == ids[1] or any(type(i) is not int or i < 0 for i in ids):
+            raise ValueError("Invalid Tekken v15 thinking markers.")
+        return ids
+
     def _encode_chat_mistral_common(
         self,
         messages: list[dict[str, Any]],

@@ -172,7 +172,16 @@ def _extract_prediction_text(pred: Any) -> str:
 
 
 def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
-    """Validate response format before encoding the tool constraints."""
+    """Validate chat request options before encoding tool constraints."""
+    ctk = body.get("chat_template_kwargs")
+    if ctk is not None:
+        if not isinstance(ctk, dict):
+            return ("chat_template_kwargs", "Expected an object for chat_template_kwargs.")
+        for key in ("enable_thinking", "thinking"):
+            if key in ctk and ctk[key] is not None and not isinstance(ctk[key], bool):
+                return (f"chat_template_kwargs.{key}", f"Expected a boolean for {key}.")
+    if "enable_thinking" in body and body["enable_thinking"] is not None and not isinstance(body["enable_thinking"], bool):
+        return ("enable_thinking", "Expected a boolean for enable_thinking.")
     if "response_format" in body and body["response_format"] is not None:
         rf = body["response_format"]
         if not isinstance(rf, dict):
@@ -188,6 +197,60 @@ def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
                 "structured output or JSON constraints (only omitted or {'type': 'text'} is supported).",
             )
 
+    return None
+
+
+def _parse_max_tokens(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 2**31 - 1:
+        raise ValueError("expected an integer from 1 to 2147483647")
+    return value
+
+
+def _thinking_disabled(body: dict[str, Any], effort: Any) -> tuple[bool, str]:
+    """Return `(disabled, param_name)` when a caller requests direct answers without reasoning."""
+    if isinstance(effort, str) and effort.strip().lower() == "none":
+        return True, "reasoning_effort"
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        if ctk.get("enable_thinking") is False:
+            return True, "chat_template_kwargs.enable_thinking"
+        if ctk.get("thinking") is False:
+            return True, "chat_template_kwargs.thinking"
+        mode = ctk.get("thinking_mode")
+        if isinstance(mode, str) and mode.strip().lower() in ("disabled", "off", "chat", "none"):
+            return True, "chat_template_kwargs.thinking_mode"
+    if body.get("enable_thinking") is False:
+        return True, "enable_thinking"
+    top_thinking = body.get("thinking")
+    if top_thinking is False:
+        return True, "thinking"
+    if isinstance(top_thinking, dict) and str(top_thinking.get("type", "")).strip().lower() == "disabled":
+        return True, "thinking"
+    return False, ""
+
+
+def _finish_reason(
+    max_tokens: int,
+    generated_tokens: int,
+    stop_ids: list[int],
+    last_token: int | None,
+    has_tool_calls: bool = False,
+) -> str:
+    """Distinguish budget truncation (`length`) from natural EOS (`stop`) and tool calls."""
+    if generated_tokens >= max_tokens and last_token != 2 and last_token not in stop_ids:
+        return "length"
+    return "tool_calls" if has_tool_calls else "stop"
+
+
+def _engine_max_seq_len(client: EngineClient) -> int | None:
+    try:
+        health = client.health()
+    except Exception:
+        return None
+    if isinstance(health, dict):
+        val = health.get("max_seq_len")
+        if type(val) is int and val > 0:
+            return val
     return None
 
 
@@ -576,8 +639,56 @@ def make_handler(
                 )
                 return
 
+            ctk = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
+            effort = body.get("reasoning_effort")
+            if effort is None:
+                effort = ctk.get("reasoning_effort", "high")
+            direct_suffix: list[int] = []
+            if not forced:
+                disable_think, disable_param = _thinking_disabled(body, effort)
+                if disable_think:
+                    try:
+                        direct_suffix = tokenizer.empty_thinking_block()
+                        effort = "low"
+                    except ValueError as exc:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": str(exc),
+                                    "type": "invalid_request_error",
+                                    "param": disable_param,
+                                    "code": "unsupported_parameter",
+                                }
+                            },
+                        )
+                        return
+
+            max_param = "max_tokens"
+            raw_max = body.get("max_tokens")
+            if raw_max is None and "max_completion_tokens" in body and body.get("max_completion_tokens") is not None:
+                max_param = "max_completion_tokens"
+                raw_max = body.get("max_completion_tokens")
+            if raw_max is None:
+                max_toks = 2048
+            else:
+                try:
+                    max_toks = _parse_max_tokens(raw_max)
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "message": f"Invalid {max_param}: {exc}",
+                                "type": "invalid_request_error",
+                                "param": max_param,
+                                "code": "invalid_value",
+                            }
+                        },
+                    )
+                    return
+
             messages = body.get("messages", [])
-            effort = body.get("reasoning_effort", "high")
             tools = body.get("tools")
             if forced and isinstance(body["tool_choice"], dict):
                 # Show only the eligible definition on a named request. The GPU
@@ -590,6 +701,25 @@ def make_handler(
             shm_gens: list[int] = []
             try:
                 prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools)
+                if direct_suffix:
+                    prompt_ids = list(prompt_ids) + direct_suffix
+                max_seq = _engine_max_seq_len(client)
+                if max_seq is not None and len(prompt_ids) >= max_seq:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "message": (
+                                    f"Prompt length ({len(prompt_ids)} tokens) exceeds "
+                                    f"context window ({max_seq})."
+                                ),
+                                "type": "invalid_request_error",
+                                "param": "messages",
+                                "code": "context_length_exceeded",
+                            }
+                        },
+                    )
+                    return
                 img_descs: list[dict[str, Any]] = []
                 if images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
@@ -603,15 +733,12 @@ def make_handler(
                             tmp_img_paths.append(fpath)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
-                max_toks = body.get("max_tokens")
-                if max_toks is None:
-                    max_toks = body.get("max_completion_tokens", 2048)
                 req: dict[str, Any] = {
                     "prompt_ids": prompt_ids,
                     "temperature": float(body.get("temperature", 1.0)),
                     "top_p": float(body.get("top_p", 1.0)),
                     "min_p": float(body.get("min_p", 0.005)),
-                    "max_tokens": int(max_toks),
+                    "max_tokens": max_toks,
                     "seed": int(body.get("seed", int(time.time() * 1000) & 0xFFFFFFFF)),
                     "stop_ids": [tokenizer.eos_id],
                 }
@@ -663,6 +790,8 @@ def make_handler(
                         sse_buf.extend(f"data: {json.dumps(tc_chunk)}\n\n".encode("utf-8"))
 
                     stream_closed = False
+                    last_tok: int | None = None
+                    reasoning_tokens = 0
                     for ev in client.stream_tokens(req, keepalive_s=5.0):
                         if ev.get("keepalive"):
                             if sse_buf:
@@ -676,6 +805,7 @@ def make_handler(
                             continue
                         if "token" in ev:
                             tok = int(ev["token"])
+                            last_tok = tok
                             if tok == tokenizer.eos_id:
                                 continue
                             if utf8_pending:
@@ -683,12 +813,14 @@ def make_handler(
                                 piece = tokenizer.decode_ids(utf8_pending, skip_special=False)
                                 if "\ufffd" in piece and len(utf8_pending) < 4:
                                     continue
+                                n_emitted = len(utf8_pending)
                                 utf8_pending.clear()
                             else:
                                 piece = tokenizer.decode_ids([tok], skip_special=False)
                                 if "\ufffd" in piece:
                                     utf8_pending.append(tok)
                                     continue
+                                n_emitted = 1
                             if piece == "[THINK]":
                                 in_think = True
                                 continue
@@ -717,6 +849,8 @@ def make_handler(
                                         break
                                     sse_buf.clear()
                                 continue
+                            if in_think:
+                                reasoning_tokens += n_emitted
                             delta = {"reasoning": piece} if in_think else {"content": piece}
                             chunk = {
                                 "id": req_id,
@@ -733,12 +867,15 @@ def make_handler(
                                 sse_buf.clear()
                         elif ev.get("done"):
                             if utf8_pending:
+                                n_left = len(utf8_pending)
                                 leftover = tokenizer.decode_ids(utf8_pending, skip_special=False)
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
                                         _emit_tc_deltas(tc_streamer.feed(leftover))
                                     else:
+                                        if in_think:
+                                            reasoning_tokens += n_left
                                         delta = {"reasoning": leftover} if in_think else {"content": leftover}
                                         rem_chunk = {
                                             "id": req_id,
@@ -748,12 +885,15 @@ def make_handler(
                                             "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                                         }
                                         sse_buf += f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8")
-                            finish_reason = "stop"
+                            p_toks = ev.get("prompt_tokens", len(prompt_ids))
+                            c_toks = ev.get("cached_tokens", 0)
+                            g_toks = ev.get("generated_tokens", 0)
+                            has_tc = False
                             if tc_streamer.active:
                                 final_tc_deltas, leftover_content = tc_streamer.finish()
                                 _emit_tc_deltas(final_tc_deltas)
                                 if tc_streamer.emitted_any:
-                                    finish_reason = "tool_calls"
+                                    has_tc = True
                                 elif leftover_content:
                                     fb_chunk = {
                                         "id": req_id,
@@ -765,27 +905,30 @@ def make_handler(
                                         ],
                                     }
                                     sse_buf += f"data: {json.dumps(fb_chunk)}\n\n".encode("utf-8")
+                            finish_reason = _finish_reason(
+                                req["max_tokens"], g_toks, req["stop_ids"], last_tok, has_tool_calls=has_tc
+                            )
                             if sse_buf:
                                 if not _write_sse(sse_buf):
                                     stream_closed = True
                                     break
                                 sse_buf.clear()
 
-                            p_toks = ev.get("prompt_tokens", len(prompt_ids))
-                            c_toks = ev.get("cached_tokens", 0)
-                            g_toks = ev.get("generated_tokens", 0)
+                            usage_obj: dict[str, Any] = {
+                                "prompt_tokens": p_toks,
+                                "completion_tokens": g_toks,
+                                "total_tokens": p_toks + g_toks,
+                                "prompt_tokens_details": {"cached_tokens": c_toks},
+                            }
+                            if reasoning_tokens > 0:
+                                usage_obj["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
                             end_chunk = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_name,
                                 "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                                "usage": {
-                                    "prompt_tokens": p_toks,
-                                    "completion_tokens": g_toks,
-                                    "total_tokens": p_toks + g_toks,
-                                    "prompt_tokens_details": {"cached_tokens": c_toks},
-                                },
+                                "usage": usage_obj,
                             }
                             if not _write_sse(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")):
                                 stream_closed = True
@@ -795,9 +938,11 @@ def make_handler(
 
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
+                last_tok = None
                 for ev in client.stream_tokens(req):
                     if "token" in ev:
                         tok = int(ev["token"])
+                        last_tok = tok
                         if forced or tok != tokenizer.eos_id:
                             gen_ids.append(tok)
                     elif ev.get("done"):
@@ -827,12 +972,32 @@ def make_handler(
                 p_toks = stats.get("prompt_tokens", len(prompt_ids))
                 c_toks = stats.get("cached_tokens", 0)
                 g_toks = stats.get("generated_tokens", len(gen_ids))
-                usage = {
+                reasoning_tokens = 0
+                if not forced and reasoning is not None:
+                    in_t = False
+                    for tid in gen_ids:
+                        p = tokenizer.decode_ids([tid], skip_special=False)
+                        if p == "[THINK]":
+                            in_t = True
+                        elif p == "[/THINK]":
+                            in_t = False
+                        elif in_t:
+                            reasoning_tokens += 1
+                usage: dict[str, Any] = {
                     "prompt_tokens": p_toks,
                     "completion_tokens": g_toks,
                     "total_tokens": p_toks + g_toks,
                     "prompt_tokens_details": {"cached_tokens": c_toks},
                 }
+                if reasoning_tokens > 0:
+                    usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+                finish_reason = (
+                    "tool_calls"
+                    if forced
+                    else _finish_reason(
+                        req["max_tokens"], g_toks, req["stop_ids"], last_tok, has_tool_calls=bool(tool_calls)
+                    )
+                )
                 if forced and body.get("stream", False):
                     base = {"id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name}
                     delta = {"role": "assistant", "tool_calls": [{"index": 0, **tool_calls[0]}]}
@@ -855,7 +1020,7 @@ def make_handler(
                             {
                                 "index": 0,
                                 "message": msg,
-                                "finish_reason": "tool_calls" if tool_calls else "stop",
+                                "finish_reason": finish_reason,
                             }
                         ],
                         "usage": usage,
@@ -892,26 +1057,67 @@ def make_handler(
                 if not isinstance(prompt, str):
                     self._send_json(400, {"error": "prompt must be a string"})
                     return
+                raw_max = body.get("max_tokens")
+                if raw_max is None:
+                    max_toks = 256
+                else:
+                    try:
+                        max_toks = _parse_max_tokens(raw_max)
+                    except ValueError as exc:
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": f"Invalid max_tokens: {exc}",
+                                    "type": "invalid_request_error",
+                                    "param": "max_tokens",
+                                    "code": "invalid_value",
+                                }
+                            },
+                        )
+                        return
                 prompt_ids = [tokenizer.bos_id] + tokenizer.encode_text(prompt)
+                max_seq = _engine_max_seq_len(client)
+                if max_seq is not None and len(prompt_ids) >= max_seq:
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "message": (
+                                    f"Prompt length ({len(prompt_ids)} tokens) exceeds "
+                                    f"context window ({max_seq})."
+                                ),
+                                "type": "invalid_request_error",
+                                "param": "prompt",
+                                "code": "context_length_exceeded",
+                            }
+                        },
+                    )
+                    return
                 req = {
                     "prompt_ids": prompt_ids,
                     "temperature": float(body.get("temperature", 1.0)),
                     "top_p": float(body.get("top_p", 1.0)),
                     "min_p": float(body.get("min_p", 0.005)),
-                    "max_tokens": int(body.get("max_tokens", 256)),
+                    "max_tokens": max_toks,
                     "seed": int(body.get("seed", 42)),
                     "stop_ids": [tokenizer.eos_id],
                 }
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
+                last_tok: int | None = None
                 for ev in client.stream_tokens(req):
                     if "token" in ev:
                         tok = int(ev["token"])
+                        last_tok = tok
                         if tok != tokenizer.eos_id:
                             gen_ids.append(tok)
                     elif ev.get("done"):
                         stats = ev
                 text = tokenizer.decode_ids(gen_ids, skip_special=True)
+                p_toks = stats.get("prompt_tokens", len(prompt_ids))
+                g_toks = stats.get("generated_tokens", len(gen_ids))
+                finish_reason = _finish_reason(req["max_tokens"], g_toks, req["stop_ids"], last_tok)
                 self._send_json(
                     200,
                     {
@@ -919,12 +1125,11 @@ def make_handler(
                         "object": "text_completion",
                         "created": int(time.time()),
                         "model": model_name,
-                        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
                         "usage": {
-                            "prompt_tokens": stats.get("prompt_tokens", len(prompt_ids)),
-                            "completion_tokens": stats.get("generated_tokens", len(gen_ids)),
-                            "total_tokens": stats.get("prompt_tokens", len(prompt_ids))
-                            + stats.get("generated_tokens", len(gen_ids)),
+                            "prompt_tokens": p_toks,
+                            "completion_tokens": g_toks,
+                            "total_tokens": p_toks + g_toks,
                         },
                     },
                 )

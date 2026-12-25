@@ -18,7 +18,14 @@ TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"typ
 NAMED = {"type": "function", "function": {"name": "lookup"}}
 SECOND = {"type": "function", "function": {"name": "calculator", "parameters": {"type": "object"}}}
 START, ARGS, CALL_ID, EOS = 701, 702, 703, 704
-MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID}
+THINK_START, THINK_END = 34, 35
+MARKERS = {
+    "[TOOL_CALLS]": START,
+    "[ARGS]": ARGS,
+    "[CALL_ID]": CALL_ID,
+    "[THINK]": THINK_START,
+    "[/THINK]": THINK_END,
+}
 
 
 class ChatOptionsTest(unittest.TestCase):
@@ -228,6 +235,99 @@ class ChatOptionsTest(unittest.TestCase):
             self.assertEqual(_parse_args(base).model_name, "custom-env-name")
             self.assertEqual(_parse_args([*base, "--model-name", "cli-name"]).model_name, "cli-name")
             self.assertEqual(_parse_args([*base, "--served-model-name", "vllm-alias"]).model_name, "vllm-alias")
+
+    def test_finish_reason_length_vs_eos_tie(self):
+        # Streaming & non-streaming chat: hitting max_tokens without EOS returns "length".
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                status, _, payload = self.post(pieces=("a", "b"), max_tokens=2, stream=stream)
+                self.assertEqual(status, 200)
+                if stream:
+                    data = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+                    self.assertEqual(data.pop(), b"[DONE]")
+                    self.assertEqual(json.loads(data[-1])["choices"][0]["finish_reason"], "length")
+                else:
+                    self.assertEqual(json.loads(payload)["choices"][0]["finish_reason"], "length")
+
+        # Natural stop on the exact final allowed token stays "stop".
+        for stream in (False, True):
+            with self.subTest(eos_tie_stream=stream):
+                status, _, payload = self.post(pieces=("a", EOS), max_tokens=2, stream=stream)
+                self.assertEqual(status, 200)
+                if stream:
+                    data = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+                    self.assertEqual(data.pop(), b"[DONE]")
+                    self.assertEqual(json.loads(data[-1])["choices"][0]["finish_reason"], "stop")
+                else:
+                    self.assertEqual(json.loads(payload)["choices"][0]["finish_reason"], "stop")
+
+    def test_thinking_disable_options_prefill_empty_thinking_block(self):
+        cases = [
+            {"reasoning_effort": "none"},
+            {"chat_template_kwargs": {"enable_thinking": False}},
+            {"chat_template_kwargs": {"thinking": False}},
+            {"chat_template_kwargs": {"thinking_mode": "disabled"}},
+            {"enable_thinking": False},
+            {"thinking": False},
+            {"thinking": {"type": "disabled"}},
+        ]
+        for opts in cases:
+            with self.subTest(opts=opts):
+                status, _, _ = self.post(pieces=("42", EOS), **opts)
+                self.assertEqual(status, 200)
+                self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs["reasoning_effort"], "low")
+                req = self.engine.stream_tokens.call_args.args[0]
+                self.assertEqual(req["prompt_ids"], [42, THINK_START, THINK_END])
+
+        # Fallback tokenizer rejects direct-answer prefill cleanly with HTTP 400.
+        status, _, payload = self.post(fallback=True, chat_template_kwargs={"enable_thinking": False})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(payload)["error"]["param"], "chat_template_kwargs.enable_thinking")
+
+    def test_reasoning_tokens_reported_in_usage(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                status, _, payload = self.post(
+                    pieces=(THINK_START, "step1", "step2", THINK_END, "ans", EOS),
+                    max_tokens=16,
+                    stream=stream,
+                )
+                self.assertEqual(status, 200)
+                if stream:
+                    data = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+                    self.assertEqual(data.pop(), b"[DONE]")
+                    usage = json.loads(data[-1])["usage"]
+                else:
+                    usage = json.loads(payload)["usage"]
+                self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], 2)
+
+    def test_overlong_prompt_returns_400_context_length_exceeded(self):
+        engine = Mock()
+        engine.health.return_value = {"max_seq_len": 4}
+        tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
+        tokenizer.eos_id = EOS
+        tokenizer.encode_chat = Mock(return_value=([1, 2, 3, 4], []))
+        tokenizer._mc_tok = Mock()
+        body = json.dumps({"model": "test", "messages": [{"role": "user", "content": "hi"}]}).encode()
+        request = (
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+            b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
+        )
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(request + body)
+        reply = io.BytesIO()
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(engine, tokenizer, "test")
+        env = {"API_KEY": "", "NC_API_KEY": "", "NC_MAX_BODY_BYTES": "65536"}
+        with patch.dict(os.environ, env), patch.object(handler, "log_message"):
+            handler(sock, ("127.0.0.1", 1), None)
+        sock.makefile.return_value = io.BytesIO(reply.getvalue())
+        with HTTPResponse(sock) as response:
+            response.begin()
+            payload = response.read()
+            self.assertEqual(response.status, 400)
+            self.assertEqual(json.loads(payload)["error"]["code"], "context_length_exceeded")
+        engine.stream_tokens.assert_not_called()
 
 
 if __name__ == "__main__":
