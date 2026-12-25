@@ -79,6 +79,7 @@ public:
             }
             madvise(base, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
             posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            madvise(base, static_cast<size_t>(st.st_size), MADV_POPULATE_READ);
             uint64_t hlen = 0;
             std::memcpy(&hlen, base, sizeof(uint64_t));
             if (8 + hlen > static_cast<uint64_t>(st.st_size)) {
