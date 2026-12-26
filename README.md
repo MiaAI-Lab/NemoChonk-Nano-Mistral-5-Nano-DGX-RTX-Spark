@@ -235,6 +235,47 @@ curl http://localhost:8888/v1/chat/completions \
 
 ---
 
+## Direct answers (experimental)
+
+On `/v1/chat/completions`, pass either `"reasoning_effort": "none"` or
+`"chat_template_kwargs": {"enable_thinking": false}`. Either setting requests
+a direct answer, even if the other field requests thinking. Omit both to
+keep the default (high). Low, high and max are the native effort levels.
+
+For ordinary chat and automatic tools, the server encodes low effort and
+prefills the two native Tekken v15 tokens `[THINK][/THINK]` at the start of
+the assistant reply. These count as prompt tokens. Required and named tool
+calls keep their existing constrained headers. This requires the official
+tokenizer. The direct answer itself works with the existing engine.
+
+This is a prompt hint. The model can still generate a new reasoning block,
+show its work in the answer or lose accuracy. The server keeps any generated
+reasoning visible to the client. Previously, `"none"` fell back to high,
+including for clients that send it automatically on background requests.
+
+### Caching direct answers
+
+Rebuild the engine and restart both services to reuse the part of a direct
+chat prompt before the empty thinking block. The next request omits that
+block when serializing the assistant reply. For text-only chat with paged
+KV, the server asks the engine to snapshot the real state just before the
+two markers. The model still receives both. Exact prompt retries can also
+hit the cache. For direct answers this replaces saving the generated tail,
+which usually cannot match re-encoded chat history.
+
+An extra prefill step may cost time on cold requests, reduce batching or
+change sampled output. Cache entries are shared and can be evicted. To
+disable this optimization while keeping direct answers, set
+`NC_DIRECT_PREFIX_CACHE=0` for the HTTP service and restart it.
+
+For the native regression test use an idle, isolated paged-KV engine with
+at least two slots, 16 prefix entries, 8192 context tokens and MTP enabled.
+Omit `--expect-mtp` if MTP is disabled.
+
+```sh
+python3 tests/direct_cache_test.py --socket "$TEST_SOCKET" --expect-mtp
+```
+
 ## Required and named function calls
 
 Rebuild the engine and restart the HTTP server together. The official Tekken

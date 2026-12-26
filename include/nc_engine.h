@@ -79,6 +79,7 @@ struct ConcurrentRequest {
     SamplingParams params;
     std::function<bool(int)> on_token;
     std::function<void(const GenerationStats&)> on_done;
+    int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
 };
 
 class NemoChonkEngine {

@@ -3807,7 +3807,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::chrono::steady_clock::time_point t_prefill_start;
         std::chrono::steady_clock::time_point t_decode_start;
         int prefill_pos = 0;
-        int turn_ckpt_pos = -1; // Prompt position of the [INST] turn-boundary checkpoint (-1 = none)
+        int turn_ckpt_pos = -1;     // Prompt position of the [INST] turn-boundary checkpoint (-1 = none)
+        int stable_prompt_end = 0;  // Optional real checkpoint before transient assistant tokens.
         int32_t cur_tok = 0;
         uint64_t rng_step = 42;
         bool prefill_done = false;
@@ -3948,7 +3949,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         release_session_vision_bufs(s, sess);
 
         // Save end-of-generation hybrid checkpoint so multi-turn/completion continuations get ~99.9% cache hit!
-        if (sess.prefill_done && sess.d_mtp_hidden &&
+        // Direct chat spends its two usual cache entries on the stable prefix
+        // and the exact prompt. Its generated tail includes a transient suffix
+        // and cannot match re-encoded history.
+        if (!sess.stable_prompt_end && sess.prefill_done && sess.d_mtp_hidden &&
             static_cast<int>(sess.committed_tokens.size()) == st.cur_pos &&
             st.cur_pos > sess.stats.prompt_tokens)
         {
@@ -4145,6 +4149,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess->sw_ema[0] = 0.56f; sess->sw_ema[1] = 0.33f; sess->sw_ema[2] = 0.20f;
                 }
                 sess->stats.prompt_tokens = static_cast<int>(sess->req.prompt_ids.size());
+                if (paged_kv_enabled_ && sess->req.cache_before_suffix == 2 &&
+                    sess->stats.prompt_tokens > 2 && sess->req.images.empty()) {
+                    sess->stable_prompt_end = sess->stats.prompt_tokens - 2;
+                }
                 sess->t_prefill_start = std::chrono::steady_clock::now();
 
                 sess->d_mtp_hidden   = scratch_.slot_mtp_hidden   + static_cast<size_t>(chosen_slot) * weights_.cfg.dim;
@@ -4208,7 +4216,20 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess->mtp_synced = (max_mtp_k > 0);
                 }
                 if (paged_kv_enabled_) {
-                    sess->turn_ckpt_pos = turn_checkpoint_pos(sess->req.prompt_ids, sess->prefill_pos);
+                    const int ckpt_end = sess->stable_prompt_end > 0
+                        ? sess->stable_prompt_end
+                        : static_cast<int>(sess->req.prompt_ids.size());
+                    if (ckpt_end > sess->prefill_pos) {
+                        std::vector<int> prefix_view(sess->req.prompt_ids.begin(),
+                                                     sess->req.prompt_ids.begin() + ckpt_end);
+                        int tp = turn_checkpoint_pos(prefix_view, sess->prefill_pos);
+                        if (sess->stable_prompt_end > 0 && tp > 0 &&
+                            sess->stable_prompt_end - tp > weights_.rt.max_batch_tokens) {
+                            // Long user turn on a direct prompt: reserve the second entry for a page boundary.
+                            tp = -1;
+                        }
+                        sess->turn_ckpt_pos = tp;
+                    }
                 }
                 prompt_tokens_total_.fetch_add(
                     static_cast<uint64_t>(sess->stats.prompt_tokens), std::memory_order_relaxed);
@@ -4441,8 +4462,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.req.prompt_ids.begin() + pos + cur_len);
                 sess.prefill_pos += cur_len;
 
-                if (paged_kv_enabled_ &&
-                    is_intermediate_checkpoint(sess.prefill_pos, prompt_len, chunk_sz, sess.turn_ckpt_pos))
+                const int ckpt_target = (sess.stable_prompt_end > 0 && pos < sess.stable_prompt_end)
+                    ? sess.stable_prompt_end
+                    : prompt_len;
+                const bool should_ckpt = paged_kv_enabled_ && (
+                    (sess.stable_prompt_end > 0 && sess.prefill_pos == sess.stable_prompt_end) ||
+                    is_intermediate_checkpoint(sess.prefill_pos, ckpt_target, chunk_sz, sess.turn_ckpt_pos));
+                if (should_ckpt)
                 {
                     bool straddles_img = false;
                     std::vector<ImageSpanKey> pfx_spans;
@@ -4567,6 +4593,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
                 int pos = sess.prefill_pos;
                 int rem = prompt_len - pos;
+                // Packed lanes finish in a single pass. Do not cross a pending checkpoint.
+                if (pos < sess.stable_prompt_end) continue;
                 if (rem <= 0 || rem > env_packed_max_lane) continue;
                 if (pos + rem > weights_.cfg.dsa_topk) continue;
                 if (sess.d_img_embed_idx_full != nullptr || sess.d_all_img_embeds != nullptr) continue;
@@ -4778,9 +4806,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 ? std::min(env_prefill_mixed_chunk, std::min(2048, weights_.rt.max_batch_tokens))
                 : weights_.rt.max_batch_tokens;
             int pos     = sess.prefill_pos;
-            // Split right after the last [INST] so system-prompt prefixes get an exact hybrid GDP checkpoint.
+            // Split right after the last [INST] (for shared system prompts) and before transient
+            // direct-answer markers (stable_prompt_end) so checkpoints capture the exact hybrid state.
+            const int chunk_target = (sess.stable_prompt_end > 0 && pos < sess.stable_prompt_end)
+                ? sess.stable_prompt_end
+                : prompt_len;
             int cur_len = paged_kv_enabled_
-                ? next_prefill_chunk_len(pos, prompt_len, chunk_sz, sess.turn_ckpt_pos)
+                ? next_prefill_chunk_len(pos, chunk_target, chunk_sz, sess.turn_ckpt_pos)
                 : std::min(chunk_sz, prompt_len - pos);
 
             if (cur_len > 0) {

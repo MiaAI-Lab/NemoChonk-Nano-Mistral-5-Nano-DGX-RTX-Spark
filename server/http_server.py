@@ -172,8 +172,37 @@ def _extract_prediction_text(pred: Any) -> str:
     return ""
 
 
+def _thinking_disabled(body: dict[str, Any], effort: Any) -> tuple[bool, str]:
+    """Return `(disabled, param_name)` when a caller requests direct answers without reasoning."""
+    if isinstance(effort, str) and effort.strip().lower() == "none":
+        return True, "reasoning_effort"
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        if ctk.get("enable_thinking") is False:
+            return True, "chat_template_kwargs.enable_thinking"
+        if ctk.get("thinking") is False:
+            return True, "chat_template_kwargs.thinking"
+        mode = ctk.get("thinking_mode")
+        if isinstance(mode, str) and mode.strip().lower() in ("disabled", "off", "chat", "none"):
+            return True, "chat_template_kwargs.thinking_mode"
+    if body.get("enable_thinking") is False:
+        return True, "enable_thinking"
+    top_thinking = body.get("thinking")
+    if top_thinking is False:
+        return True, "thinking"
+    if isinstance(top_thinking, dict) and str(top_thinking.get("type", "")).strip().lower() == "disabled":
+        return True, "thinking"
+    return False, ""
+
+
 def _validate_chat_constraints(body: dict[str, Any]) -> tuple[str, str] | None:
-    """Validate response format before encoding the tool constraints."""
+    """Validate chat options before encoding the tool constraints."""
+    kwargs = body.get("chat_template_kwargs")
+    if kwargs is not None:
+        if not isinstance(kwargs, dict):
+            return "chat_template_kwargs", "Expected an object for chat_template_kwargs."
+        if "enable_thinking" in kwargs and not isinstance(kwargs["enable_thinking"], bool):
+            return "chat_template_kwargs.enable_thinking", "Expected a boolean for enable_thinking."
     if "response_format" in body and body["response_format"] is not None:
         rf = body["response_format"]
         if not isinstance(rf, dict):
@@ -649,6 +678,35 @@ def make_handler(
                     forced = tokenizer.forced_tool(body.get("tool_choice"), body.get("tools"))
                 except ValueError as exc:
                     constraint_err = ("tool_choice", str(exc))
+            messages = body.get("messages", [])
+            kwargs = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
+            reasoning_obj = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+            effort = (
+                body.get("reasoning_effort")
+                or kwargs.get("reasoning_effort")
+                or reasoning_obj.get("effort")
+                or os.environ.get("NC_DEFAULT_REASONING_EFFORT")
+                or "high"
+            )
+            # continue_final_message (or vLLM's add_generation_prompt: false) continues a final assistant message.
+            # Its reasoning comes as `<think>` text; one left open means the reply starts inside the think block
+            last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+            continue_final = last.get("role") == "assistant" and not last.get("tool_calls") and (
+                bool(body.get("continue_final_message")) or body.get("add_generation_prompt") is False)
+            thinking, closed, _ = split_think_prefix(str(last.get("content") or "")) if continue_final else (None, True, "")
+            open_think = thinking is not None and not closed
+
+            suffix = []
+            # Forced calls already start with a constrained tool header, and continue_final resumes mid-turn.
+            # For ordinary chat, prime the assistant with an empty thinking block before decoding.
+            if constraint_err is None and not forced and not continue_final:
+                disable_think, disable_param = _thinking_disabled(body, effort)
+                if disable_think:
+                    try:
+                        suffix = tokenizer.empty_thinking_block()
+                        effort = "low"
+                    except ValueError as exc:
+                        constraint_err = (disable_param, str(exc))
             if constraint_err is not None:
                 param, msg = constraint_err
                 self._send_json(
@@ -664,28 +722,12 @@ def make_handler(
                 )
                 return
 
-            messages = body.get("messages", [])
-            kwargs, reasoning = body.get("chat_template_kwargs"), body.get("reasoning")
-            effort = (
-                body.get("reasoning_effort")
-                or (kwargs.get("reasoning_effort") if isinstance(kwargs, dict) else None)
-                or (reasoning.get("effort") if isinstance(reasoning, dict) else None)
-                or "high"
-            )
             tools = body.get("tools")
             if forced and isinstance(body["tool_choice"], dict):
                 # Show only the eligible definition on a named request. The GPU
                 # still enforces the header, even when user text names a rival.
                 selected = body["tool_choice"]["function"]["name"]
                 tools = [tool for tool in tools if tool["function"]["name"] == selected]
-
-            # continue_final_message (or vLLM's add_generation_prompt: false) continues a final assistant message.
-            # Its reasoning comes as `<think>` text; one left open means the reply starts inside the think block
-            last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
-            continue_final = last.get("role") == "assistant" and not last.get("tool_calls") and (
-                bool(body.get("continue_final_message")) or body.get("add_generation_prompt") is False)
-            thinking, closed, _ = split_think_prefix(str(last.get("content") or "")) if continue_final else (None, True, "")
-            open_think = thinking is not None and not closed
 
             tmp_img_paths: list[str] = []
             sse_open = False
@@ -694,6 +736,8 @@ def make_handler(
             try:
                 prompt_ids, images = tokenizer.encode_chat(messages, reasoning_effort=effort, tools=tools,
                                                            continue_final=continue_final)
+                if suffix:
+                    prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
                 if images:
                     shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
@@ -732,6 +776,10 @@ def make_handler(
                     "seed": _seed(body),
                     "stop_ids": [tokenizer.eos_id],
                 }
+                # Only the HTTP-added suffix disappears when chat history is re-encoded.
+                # Never trust a caller-supplied cache boundary or infer one from text.
+                if suffix and not images and os.environ.get("NC_DIRECT_PREFIX_CACHE", "1") != "0":
+                    req["cache_before_suffix"] = len(suffix)
                 if forced:
                     req["tool_header_ids"] = forced.wire_ids()
                     req["stop_ids"].append(forced.start_id)
