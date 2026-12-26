@@ -670,6 +670,18 @@ void launch_sigmoid_bias_topk(
     int T, int num_experts, int top_k, float routed_scale,
     cudaStream_t stream);
 
+// Fused router top-k + small-batch expert dedup (T=2..8, E<=512): one 256-thread block
+// does warp-per-token top-10 exact sigmoid+bias selection, zeroes out_accum_f32, and builds
+// the expert histogram/offsets/gather maps used by launch_moe_mxfp4_latent(..., dedup_precomputed=true).
+void launch_router_topk_dedup_small(
+    const float* logits,
+    const float* router_bias,
+    int32_t* topk_ids,
+    float* topk_weights,
+    float* out_accum_f32,
+    int T, int num_experts, int top_k, float routed_scale, int latent_dim,
+    cudaStream_t stream);
+
 // Fused MXFP4 Latent Routed Experts:
 //   x_latent [T, 768] -> w1 [E, 4096, 768] (MXFP4) -> clamped_relu2(16.0) -> w2 [E, 768, 4096] (MXFP4)
 //   -> weighted sum over top_k=10 -> out_latent [T, 768]
@@ -692,7 +704,8 @@ void launch_moe_mxfp4_latent(
     __nv_bfloat16* x_grouped_scratch = nullptr, // [T * 10, 768]
     __nv_bfloat16* o_grouped_scratch = nullptr, // [T * 10, 768]
     int32_t* gather_idx_scratch      = nullptr, // [T * 10]
-    float* gather_wt_scratch         = nullptr  // [T * 10]
+    float* gather_wt_scratch         = nullptr, // [T * 10]
+    bool dedup_precomputed           = false    // true after launch_router_topk_dedup_small (T=2..8)
 );
 
 // Round 2 Bet 1A: Exhaustive 256x256 GPU parity check for FP4x2->BF16x2 LUT + HMUL2.BF16_V2

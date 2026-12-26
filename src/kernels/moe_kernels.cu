@@ -433,6 +433,84 @@ __device__ __forceinline__ __half2 decode_fp4x2_h2_hw(uint8_t packed) {
     return *reinterpret_cast<__half2*>(&h2r);
 }
 
+// Parallel exclusive prefix scan + active-expert compaction for E<=512 with exactly 256 threads.
+// Produces the same sorted uniq_ids/uniq_offs/uniq_cnts and s_cur initial offsets as the old
+// single-thread 512-iteration loop, but in O(log 512) instead of O(512) serial steps.
+__device__ __forceinline__ void moe_dedup_prefix_compact_512(
+    const int32_t* __restrict__ s_cnt,
+    int32_t* __restrict__ s_cur,
+    int32_t* __restrict__ s_warp_c,
+    int32_t* __restrict__ s_warp_a,
+    int32_t* __restrict__ uniq_ids,
+    int32_t* __restrict__ uniq_offs,
+    int32_t* __restrict__ uniq_cnts,
+    int32_t* __restrict__ d_num_uniq,
+    int32_t* __restrict__ d_uniq_accum,
+    int E)
+{
+    int tid  = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int e0 = tid * 2;
+    int e1 = e0 + 1;
+    int c0 = s_cnt[e0];
+    int c1 = s_cnt[e1];
+    bool in0 = (e0 < E);
+    bool in1 = (e1 < E);
+    int a0 = (in0 && c0 > 0) ? 1 : 0;
+    int a1 = (in1 && c1 > 0) ? 1 : 0;
+    int pc = (in0 ? c0 : 0) + (in1 ? c1 : 0);
+    int pa = a0 + a1;
+    int ic = pc, ia = pa;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int tc = __shfl_up_sync(0xffffffffu, ic, off);
+        int ta = __shfl_up_sync(0xffffffffu, ia, off);
+        if (lane >= off) { ic += tc; ia += ta; }
+    }
+    if (lane == 31) { s_warp_c[warp] = ic; s_warp_a[warp] = ia; }
+    __syncthreads();
+    if (warp == 0) {
+        int wc = (lane < 8) ? s_warp_c[lane] : 0;
+        int wa = (lane < 8) ? s_warp_a[lane] : 0;
+        int wic = wc, wia = wa;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int tc = __shfl_up_sync(0xffffffffu, wic, off);
+            int ta = __shfl_up_sync(0xffffffffu, wia, off);
+            if (lane >= off) { wic += tc; wia += ta; }
+        }
+        if (lane < 8) {
+            s_warp_c[lane] = wic - wc; // exclusive warp offset
+            s_warp_a[lane] = wia - wa;
+        }
+        if (lane == 7) { s_warp_c[8] = wic; s_warp_a[8] = wia; }
+    }
+    __syncthreads();
+    int base_c = s_warp_c[warp] + (ic - pc);
+    int base_a = s_warp_a[warp] + (ia - pa);
+    if (a0) {
+        int pos = base_a;
+        uniq_ids[pos]  = e0;
+        uniq_offs[pos] = base_c;
+        uniq_cnts[pos] = c0;
+    }
+    s_cur[e0] = base_c;
+    int base1_c = base_c + (in0 ? c0 : 0);
+    int base1_a = base_a + a0;
+    if (a1) {
+        int pos = base1_a;
+        uniq_ids[pos]  = e1;
+        uniq_offs[pos] = base1_c;
+        uniq_cnts[pos] = c1;
+    }
+    s_cur[e1] = base1_c;
+    if (tid == 255) {
+        *d_num_uniq = s_warp_a[8];
+        if (d_uniq_accum) atomicAdd(d_uniq_accum, s_warp_a[8]);
+    }
+}
+
 // ============================================================================
 // Zero-Sync GPU-Only Expert Deduplication for Decode / Multi-Draft Verify (T = 2..16)
 //   - Runs in 1 block (~3 us): ZERO cudaStreamSynchronize, ZERO D2H/H2D!
@@ -449,23 +527,30 @@ __global__ void moe_dedup_small_batch_kernel(
     float* __restrict__ gather_wt,           // [T * 10]
     float* __restrict__ out_accum_f32,       // [T * L]
     int32_t* __restrict__ d_uniq_accum,      // optional [1] telemetry counter
+    uint32_t* __restrict__ done_counters,    // [32 * 8] W2 completion counters (zeroed here)
+    int32_t* __restrict__ tok_valid,         // [32] valid top-k slot count per token
     int T, int top_k, int E, int L)
 {
     __shared__ int32_t s_cnt[512];
     __shared__ int32_t s_cur[512];
+    __shared__ int32_t s_warp_c[9];
+    __shared__ int32_t s_warp_a[9];
+    __shared__ int32_t s_tokcnt[32];
 
     int tid = threadIdx.x;
     int total_slots = T * top_k;
 
-    // 1. Zero out_accum_f32 [T * L] (vectorized float4)
+    // 1. Zero out_accum_f32 [T * L] (vectorized float4), completion counters and token slot counts
     int total_f4 = (T * L) >> 2;
     float4* acc4 = reinterpret_cast<float4*>(out_accum_f32);
     for (int i = tid; i < total_f4; i += blockDim.x) {
         acc4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
+    for (int i = tid; i < 32 * 8; i += blockDim.x) done_counters[i] = 0u;
+    if (tid < 32) s_tokcnt[tid] = 0;
 
     // 2. Zero expert histogram
-    for (int e = tid; e < E; e += blockDim.x) {
+    for (int e = tid; e < 512; e += blockDim.x) {
         s_cnt[e] = 0;
     }
     __syncthreads();
@@ -475,31 +560,146 @@ __global__ void moe_dedup_small_batch_kernel(
         int e = topk_ids[i];
         if (e >= 0 && e < E) {
             atomicAdd(&s_cnt[e], 1);
+            atomicAdd(&s_tokcnt[i / top_k], 1);
         }
     }
     __syncthreads();
+    if (tid < T) tok_valid[tid] = s_tokcnt[tid];
 
-    // 4. Compact unique active experts + prefix-sum offsets (single thread over 512 in smem = ~1 us!)
-    if (tid == 0) {
-        int u = 0;
-        int off = 0;
-        for (int e = 0; e < E; ++e) {
-            int c = s_cnt[e];
-            s_cur[e] = off;
-            if (c > 0) {
-                uniq_ids[u]  = e;
-                uniq_offs[u] = off;
-                uniq_cnts[u] = c;
-                u++;
-                off += c;
-            }
-        }
-        *d_num_uniq = u;
-        if (d_uniq_accum) atomicAdd(d_uniq_accum, u);
-    }
+    // 4. Compact unique active experts + prefix-sum offsets (parallel scan over 512 in smem)
+    moe_dedup_prefix_compact_512(
+        s_cnt, s_cur, s_warp_c, s_warp_a,
+        uniq_ids, uniq_offs, uniq_cnts, d_num_uniq, d_uniq_accum, E);
     __syncthreads();
 
     // 5. Scatter gather_tok / gather_wt into expert-grouped positions (no CPU sync!)
+    for (int i = tid; i < total_slots; i += blockDim.x) {
+        int e = topk_ids[i];
+        if (e >= 0 && e < E) {
+            int dst = atomicAdd(&s_cur[e], 1);
+            gather_tok[dst] = i / top_k;
+            gather_wt[dst]  = topk_weights[i];
+        }
+    }
+}
+
+// Fused exact sigmoid+bias top-k + small-batch dedup for T=2..8 (one 256-thread block):
+//   - warps 0..T-1 each run a warp-parallel exact top-10 selection for one token
+//   - then all 256 threads zero out_accum_f32 and build the dedup maps for W1/W2
+__global__ void sigmoid_bias_topk_dedup_small_kernel(
+    const float* __restrict__ logits,       // [T, E]
+    const float* __restrict__ router_bias,  // [E]
+    int32_t* __restrict__ topk_ids,         // [T, 10]
+    float* __restrict__ topk_weights,       // [T, 10]
+    int32_t* __restrict__ d_num_uniq,       // [1]
+    int32_t* __restrict__ uniq_ids,         // [<= T * 10]
+    int32_t* __restrict__ uniq_offs,        // [<= T * 10]
+    int32_t* __restrict__ uniq_cnts,        // [<= T * 10]
+    int32_t* __restrict__ gather_tok,       // [T * 10]
+    float* __restrict__ gather_wt,          // [T * 10]
+    float* __restrict__ out_accum_f32,      // [T * L]
+    int32_t* __restrict__ d_uniq_accum,     // optional [1] telemetry counter
+    uint32_t* __restrict__ done_counters,   // [32 * 8] W2 completion counters (zeroed here)
+    int32_t* __restrict__ tok_valid,        // [32] valid top-k slot count per token
+    int T, int E, int top_k, float routed_scale, int L)
+{
+    __shared__ float s_scores[8][512];
+    __shared__ float s_keys[8][512];
+    __shared__ int32_t s_ids[8][16];
+    __shared__ float s_wts[8][16];
+    __shared__ int32_t s_cnt[512];
+    __shared__ int32_t s_cur[512];
+    __shared__ int32_t s_warp_c[9];
+    __shared__ int32_t s_warp_a[9];
+    __shared__ int32_t s_tokcnt[32];
+
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int total_slots = T * top_k;
+
+    // 1. Warp-per-token exact sigmoid+bias top-k (identical selection/tie-break/wsum order to
+    //    sigmoid_bias_topk_kernel: highest key, ties to lower expert id, scores summed in k order).
+    if (warp < T) {
+        int t = warp;
+        float* scores = s_scores[t];
+        float* keys   = s_keys[t];
+        const float* row = logits + static_cast<int64_t>(t) * E;
+        for (int e = lane; e < E; e += 32) {
+            float sc = sigmoidf_fast(row[e]);
+            scores[e] = sc;
+            keys[e]   = sc + router_bias[e];
+        }
+        __syncwarp();
+        for (int k = 0; k < top_k; ++k) {
+            float best_v = -FLT_MAX;
+            int32_t best_i = 0x7FFFFFFF;
+            for (int e = lane; e < E; e += 32) {
+                float kv = keys[e];
+                if (kv > best_v || (kv == best_v && e < best_i)) {
+                    best_v = kv;
+                    best_i = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0) {
+                s_ids[t][k] = best_i;
+                s_wts[t][k] = scores[best_i];
+                keys[best_i] = -FLT_MAX;
+            }
+            __syncwarp();
+        }
+        if (lane == 0) {
+            float sum_w = 0.0f;
+            for (int k = 0; k < top_k; ++k) sum_w += s_wts[t][k];
+            float inv_sum = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                topk_ids[t * top_k + k]     = s_ids[t][k];
+                topk_weights[t * top_k + k] = s_wts[t][k] * inv_sum;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Zero out_accum_f32 [T * L] (vectorized float4), identical to moe_dedup_small_batch_kernel
+    int total_f4 = (T * L) >> 2;
+    float4* acc4 = reinterpret_cast<float4*>(out_accum_f32);
+    for (int i = tid; i < total_f4; i += blockDim.x) {
+        acc4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    // 3. Zero expert histogram, completion counters and per-token slot counts
+    for (int e = tid; e < 512; e += blockDim.x) s_cnt[e] = 0;
+    for (int i = tid; i < 32 * 8; i += blockDim.x) done_counters[i] = 0u;
+    if (tid < 32) s_tokcnt[tid] = 0;
+    __syncthreads();
+
+    // 4. Count occurrences of each expert across all T * top_k slots
+    for (int i = tid; i < total_slots; i += blockDim.x) {
+        int e = topk_ids[i];
+        if (e >= 0 && e < E) {
+            atomicAdd(&s_cnt[e], 1);
+            atomicAdd(&s_tokcnt[i / top_k], 1);
+        }
+    }
+    __syncthreads();
+    if (tid < T) tok_valid[tid] = s_tokcnt[tid];
+
+    // 5. Compact unique active experts + prefix-sum offsets (parallel scan over 512 in smem)
+    moe_dedup_prefix_compact_512(
+        s_cnt, s_cur, s_warp_c, s_warp_a,
+        uniq_ids, uniq_offs, uniq_cnts, d_num_uniq, d_uniq_accum, E);
+    __syncthreads();
+
+    // 6. Scatter gather_tok / gather_wt into expert-grouped positions
     for (int i = tid; i < total_slots; i += blockDim.x) {
         int e = topk_ids[i];
         if (e >= 0 && e < E) {
@@ -2784,6 +2984,9 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel(
     const float* __restrict__ gather_wt,          // [total_slots]
     const W2StripeK32* __restrict__ w2_kmajor,    // [E, 128, 3]
     float* __restrict__ out_accum_f32,            // [T, 768]
+    __nv_bfloat16* __restrict__ out_latent,       // [T, 768] final BF16 (written by last contributor)
+    uint32_t* __restrict__ done_counters,         // [T * num_stripes] completion counters
+    const int32_t* __restrict__ tok_valid,        // [T] valid top-k slot count per token
     int hidden_dim, int latent_dim, int split_k)
 {
     int ui = blockIdx.y;
@@ -2814,6 +3017,7 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel(
     __shared__ int32_t  s_n_live;
     __shared__ int32_t  s_tok[M_CAP];
     __shared__ float    s_wt[M_CAP];
+    __shared__ int32_t  s_convert;
     __align__(16) __shared__ uint8_t s_code[2][32][128];
     __align__(16) __shared__ uint8_t s_scale[2][256];
     __shared__ __nv_bfloat16 s_x[2][32][M_CAP + 2];
@@ -2847,97 +3051,119 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel(
     __syncthreads();
 
     int n_live = s_n_live;
-    if (n_live == 0) return;
-
-    const W2StripeK32* exp_base = w2_kmajor + static_cast<int64_t>(expert_id) * num_bk * num_stripes;
-
-    auto issue_stage = [&](int st, int bk, uint32_t live) {
-        const W2StripeK32* blk_ptr = exp_base + static_cast<int64_t>(bk) * num_stripes + n_stripe;
-        if (tid < 16) {
-            cp_async_cg_16(&s_scale[st][tid << 4], blk_ptr->scale + (tid << 4), true);
-        }
-        int k_in = tid >> 3;
-        int c16  = tid & 7;
-        if ((live >> k_in) & 1u) {
-            cp_async_cg_16_l2<256>(&s_code[st][k_in][c16 << 4], blk_ptr->code[k_in] + (c16 << 4), true);
-        }
-        cp_async_commit();
-        if ((live >> lane) & 1u) {
-            int k_abs = (bk << 5) + lane;
-            for (int m = warp; m < cnt; m += 8) {
-                s_x[st][lane][m] = __ldg(inter_in + static_cast<int64_t>(off + m) * hidden_dim + k_abs);
-            }
-        }
-    };
-
-    issue_stage(0, s_live_bk[0], s_live_msk[0]);
-    if (n_live > 1) {
-        issue_stage(1, s_live_bk[1], s_live_msk[1]);
-    }
-
-    const int p     = ((tid >> 4) << 3) | (tid & 7);
-    const int is_hi = (tid >> 3) & 1;
-
     float acc[M_CAP];
     #pragma unroll
     for (int m = 0; m < M_CAP; ++m) acc[m] = 0.0f;
 
-    auto run_block_k = [&](auto k_tag, int st, uint32_t live, float sc) {
-        constexpr int KU = decltype(k_tag)::value;
-        while (live != 0u) {
-            int k_in = __ffs(live) - 1;
-            live &= (live - 1u);
-            float2 wf = decode_fp4x2_hw(s_code[st][k_in][p]);
-            float wv  = (is_hi ? wf.y : wf.x) * sc;
-            #pragma unroll
-            for (int m = 0; m < KU; ++m) {
-                if (m < cnt) {
-                    acc[m] = fmaf(wv, __bfloat162float(s_x[st][k_in][m]), acc[m]);
+    if (n_live > 0) {
+        const W2StripeK32* exp_base = w2_kmajor + static_cast<int64_t>(expert_id) * num_bk * num_stripes;
+
+        auto issue_stage = [&](int st, int bk, uint32_t live) {
+            const W2StripeK32* blk_ptr = exp_base + static_cast<int64_t>(bk) * num_stripes + n_stripe;
+            if (tid < 16) {
+                cp_async_cg_16(&s_scale[st][tid << 4], blk_ptr->scale + (tid << 4), true);
+            }
+            int k_in = tid >> 3;
+            int c16  = tid & 7;
+            if ((live >> k_in) & 1u) {
+                cp_async_cg_16_l2<256>(&s_code[st][k_in][c16 << 4], blk_ptr->code[k_in] + (c16 << 4), true);
+            }
+            cp_async_commit();
+            if ((live >> lane) & 1u) {
+                int k_abs = (bk << 5) + lane;
+                for (int m = warp; m < cnt; m += 8) {
+                    s_x[st][lane][m] = __ldg(inter_in + static_cast<int64_t>(off + m) * hidden_dim + k_abs);
                 }
             }
+        };
+
+        issue_stage(0, s_live_bk[0], s_live_msk[0]);
+        if (n_live > 1) {
+            issue_stage(1, s_live_bk[1], s_live_msk[1]);
         }
-    };
 
-    for (int li = 0; li < n_live; ++li) {
-        if (li + 1 < n_live) cp_async_wait<1>();
-        else                 cp_async_wait<0>();
-        __syncthreads();
+        const int p     = ((tid >> 4) << 3) | (tid & 7);
+        const int is_hi = (tid >> 3) & 1;
 
-        int st        = li & 1;
-        uint32_t live = s_live_msk[li];
-        float sc      = ue8m0_to_float(s_scale[st][tid]);
-
-        if (cnt == 1) {
-            run_block_k(std::integral_constant<int, 1>{}, st, live, sc);
-        } else if (cnt == 2) {
-            run_block_k(std::integral_constant<int, 2>{}, st, live, sc);
-        } else if (cnt <= 4) {
-            run_block_k(std::integral_constant<int, 4>{}, st, live, sc);
-        } else {
-            if constexpr (M_CAP >= 8) {
-                if (cnt <= 8) {
-                    run_block_k(std::integral_constant<int, 8>{}, st, live, sc);
-                } else if constexpr (M_CAP >= 16) {
-                    if (cnt <= 16) {
-                        run_block_k(std::integral_constant<int, 16>{}, st, live, sc);
-                    } else if constexpr (M_CAP >= 32) {
-                        run_block_k(std::integral_constant<int, 32>{}, st, live, sc);
+        auto run_block_k = [&](auto k_tag, int st, uint32_t live, float sc) {
+            constexpr int KU = decltype(k_tag)::value;
+            while (live != 0u) {
+                int k_in = __ffs(live) - 1;
+                live &= (live - 1u);
+                float2 wf = decode_fp4x2_hw(s_code[st][k_in][p]);
+                float wv  = (is_hi ? wf.y : wf.x) * sc;
+                #pragma unroll
+                for (int m = 0; m < KU; ++m) {
+                    if (m < cnt) {
+                        acc[m] = fmaf(wv, __bfloat162float(s_x[st][k_in][m]), acc[m]);
                     }
                 }
             }
+        };
+
+        for (int li = 0; li < n_live; ++li) {
+            if (li + 1 < n_live) cp_async_wait<1>();
+            else                 cp_async_wait<0>();
+            __syncthreads();
+
+            int st        = li & 1;
+            uint32_t live = s_live_msk[li];
+            float sc      = ue8m0_to_float(s_scale[st][tid]);
+
+            if (cnt == 1) {
+                run_block_k(std::integral_constant<int, 1>{}, st, live, sc);
+            } else if (cnt == 2) {
+                run_block_k(std::integral_constant<int, 2>{}, st, live, sc);
+            } else if (cnt <= 4) {
+                run_block_k(std::integral_constant<int, 4>{}, st, live, sc);
+            } else {
+                if constexpr (M_CAP >= 8) {
+                    if (cnt <= 8) {
+                        run_block_k(std::integral_constant<int, 8>{}, st, live, sc);
+                    } else if constexpr (M_CAP >= 16) {
+                        if (cnt <= 16) {
+                            run_block_k(std::integral_constant<int, 16>{}, st, live, sc);
+                        } else if constexpr (M_CAP >= 32) {
+                            run_block_k(std::integral_constant<int, 32>{}, st, live, sc);
+                        }
+                    }
+                }
+            }
+
+            __syncthreads();
+            if (li + 2 < n_live) {
+                issue_stage((li + 2) & 1, s_live_bk[li + 2], s_live_msk[li + 2]);
+            }
         }
 
-        __syncthreads();
-        if (li + 2 < n_live) {
-            issue_stage((li + 2) & 1, s_live_bk[li + 2], s_live_msk[li + 2]);
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            if (m < cnt && acc[m] != 0.0f) {
+                atomicAdd(&out_accum_f32[static_cast<int64_t>(s_tok[m]) * latent_dim + n_abs], acc[m] * s_wt[m]);
+            }
         }
     }
 
-    #pragma unroll
-    for (int m = 0; m < M_CAP; ++m) {
-        if (m < cnt && acc[m] != 0.0f) {
-            atomicAdd(&out_accum_f32[static_cast<int64_t>(s_tok[m]) * latent_dim + n_abs], acc[m] * s_wt[m]);
+    // Fused final f32->BF16 conversion: the last contributor for each (token, stripe) converts its
+    // 256 output columns, eliminating the separate f32_to_bf16 kernel launch per MoE layer.
+    __threadfence();
+    __syncthreads();
+    for (int m = 0; m < cnt; ++m) {
+        int tok = s_tok[m];
+        if (tid == 0) {
+            uint32_t expected = static_cast<uint32_t>(tok_valid[tok]) * static_cast<uint32_t>(split_k);
+            uint32_t prev = atomicAdd(&done_counters[static_cast<size_t>(tok) * num_stripes + n_stripe], 1u);
+            s_convert = (expected > 0u && prev + 1u == expected) ? 1 : 0;
         }
+        __syncthreads();
+        if (s_convert) {
+            __threadfence();
+            int col = (n_stripe << 8) + tid;
+            int64_t idx = static_cast<int64_t>(tok) * latent_dim + col;
+            float v = reinterpret_cast<const volatile float*>(out_accum_f32)[idx];
+            out_latent[idx] = __float2bfloat16(v);
+        }
+        __syncthreads();
     }
 }
 
@@ -3690,6 +3916,8 @@ struct GpuSmallDedupBuf {
     int32_t*  d_gtok     = nullptr;
     float*    d_gwt      = nullptr;
     uint32_t* d_act_mask = nullptr; // [320, 128] = 163,840 B (0.156 MiB)
+    uint32_t* d_done     = nullptr; // [32 * 8] per-(token,stripe) W2 last-contributor counters
+    int32_t*  d_tok_valid = nullptr; // [32] valid top-k slots per token
     void ensure() {
         if (!d_num_uniq) {
             NC_CUDA_CHECK(cudaMalloc(&d_num_uniq, sizeof(int32_t)));
@@ -3699,6 +3927,8 @@ struct GpuSmallDedupBuf {
             NC_CUDA_CHECK(cudaMalloc(&d_gtok,     512 * sizeof(int32_t)));
             NC_CUDA_CHECK(cudaMalloc(&d_gwt,      512 * sizeof(float)));
             NC_CUDA_CHECK(cudaMalloc(&d_act_mask, 320 * 128 * sizeof(uint32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_done,      32 * 8 * sizeof(uint32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tok_valid, 32 * sizeof(int32_t)));
         }
     }
 };
@@ -4082,6 +4312,25 @@ void launch_sigmoid_bias_topk(
         logits, router_bias, topk_ids, topk_weights, T, num_experts, top_k, routed_scale);
 }
 
+void launch_router_topk_dedup_small(
+    const float* logits,
+    const float* router_bias,
+    int32_t* topk_ids,
+    float* topk_weights,
+    float* out_accum_f32,
+    int T, int num_experts, int top_k, float routed_scale, int latent_dim,
+    cudaStream_t stream)
+{
+    if (T <= 0) return;
+    g_dedup.ensure();
+    sigmoid_bias_topk_dedup_small_kernel<<<1, 256, 0, stream>>>(
+        logits, router_bias, topk_ids, topk_weights,
+        g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+        g_dedup.d_gtok, g_dedup.d_gwt, out_accum_f32, g_moe_small_uniq_counter,
+        g_dedup.d_done, g_dedup.d_tok_valid,
+        T, num_experts, top_k, routed_scale, latent_dim);
+}
+
 void launch_moe_mxfp4_latent(
     const __nv_bfloat16* x_latent,
     const int32_t* topk_ids,
@@ -4098,7 +4347,8 @@ void launch_moe_mxfp4_latent(
     __nv_bfloat16* x_grouped_scratch,
     __nv_bfloat16* o_grouped_scratch,
     int32_t* gather_idx_scratch,
-    float* gather_wt_scratch)
+    float* gather_wt_scratch,
+    bool dedup_precomputed)
 {
     if (T <= 0) return;
     constexpr int TOP_K = 10;
@@ -4110,8 +4360,12 @@ void launch_moe_mxfp4_latent(
     if (T >= 2 && T <= 32 && experts.num_experts <= 512) {
         g_dedup.ensure();
 
-        int32_t* gtok = gather_idx_scratch ? gather_idx_scratch : g_dedup.d_gtok;
-        float*   gwt  = gather_wt_scratch  ? gather_wt_scratch  : g_dedup.d_gwt;
+        // When the fused router kernel prepared the dedup maps, its gather maps live in g_dedup
+        // (ignore any caller-provided scratch buffers that the fused kernel did not write).
+        int32_t* gtok = dedup_precomputed ? g_dedup.d_gtok
+                                          : (gather_idx_scratch ? gather_idx_scratch : g_dedup.d_gtok);
+        float*   gwt  = dedup_precomputed ? g_dedup.d_gwt
+                                          : (gather_wt_scratch ? gather_wt_scratch : g_dedup.d_gwt);
         const bool use_kmajor = (experts.w2_kmajor != nullptr) &&
                                 ((experts.latent_dim % 256) == 0) &&
                                 ((experts.hidden_dim % 32) == 0) &&
@@ -4120,11 +4374,15 @@ void launch_moe_mxfp4_latent(
         uint8_t*  act_mask_u8 = use_kmajor ? reinterpret_cast<uint8_t*>(g_dedup.d_act_mask) : nullptr;
 
         // 1. 1-block GPU dedup + zero out_accum_f32 (~3 us, ZERO CPU syncs, ZERO act_mask memset!)
-        moe_dedup_small_batch_kernel<<<1, 256, 0, stream>>>(
-            topk_ids, topk_weights,
-            g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
-            gtok, gwt, out_accum_f32, g_moe_small_uniq_counter,
-            T, TOP_K, experts.num_experts, experts.latent_dim);
+        //    Skipped when the fused router top-k kernel already prepared the dedup maps.
+        if (!dedup_precomputed) {
+            moe_dedup_small_batch_kernel<<<1, 256, 0, stream>>>(
+                topk_ids, topk_weights,
+                g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                gtok, gwt, out_accum_f32, g_moe_small_uniq_counter,
+                g_dedup.d_done, g_dedup.d_tok_valid,
+                T, TOP_K, experts.num_experts, experts.latent_dim);
+        }
 
         // 2. Deduplicated W1 + clamped_relu2(16.0): exclusive direct byte store to act_mask_u8 (0 atomics!)
         constexpr int WARPS_W1 = 8;
@@ -4145,17 +4403,20 @@ void launch_moe_mxfp4_latent(
             if (T <= 4) {
                 moe_w2_kmajor_sparse_dedup_kernel<4><<<grid_w2, 256, 0, stream>>>(
                     inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
-                    gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                    gtok, gwt, experts.w2_kmajor, out_accum_f32, out_latent,
+                    g_dedup.d_done, g_dedup.d_tok_valid,
                     experts.hidden_dim, experts.latent_dim, split_k);
             } else if (T <= 16) {
                 moe_w2_kmajor_sparse_dedup_kernel<16><<<grid_w2, 256, 0, stream>>>(
                     inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
-                    gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                    gtok, gwt, experts.w2_kmajor, out_accum_f32, out_latent,
+                    g_dedup.d_done, g_dedup.d_tok_valid,
                     experts.hidden_dim, experts.latent_dim, split_k);
             } else {
                 moe_w2_kmajor_sparse_dedup_kernel<32><<<grid_w2, 256, 0, stream>>>(
                     inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
-                    gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                    gtok, gwt, experts.w2_kmajor, out_accum_f32, out_latent,
+                    g_dedup.d_done, g_dedup.d_tok_valid,
                     experts.hidden_dim, experts.latent_dim, split_k);
             }
         } else {
@@ -4167,9 +4428,11 @@ void launch_moe_mxfp4_latent(
                 experts.hidden_dim, experts.latent_dim);
         }
 
-        int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
-        f32_to_bf16_kernel<<<static_cast<int>((out_numel + 255) / 256), 256, 0, stream>>>(
-            out_accum_f32, out_latent, out_numel);
+        if (!use_kmajor) {
+            int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
+            f32_to_bf16_kernel<<<static_cast<int>((out_numel + 255) / 256), 256, 0, stream>>>(
+                out_accum_f32, out_latent, out_numel);
+        }
         return;
     }
 
