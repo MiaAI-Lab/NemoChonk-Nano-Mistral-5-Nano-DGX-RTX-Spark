@@ -128,7 +128,57 @@ __global__ void wide_write_dual_read_rmsnorm_kernel(
     float ss1 = 0.0f;
     float ss2 = 0.0f;
 
-    for (int d = threadIdx.x; d < D; d += BLOCK_THREADS) {
+    // Issue the loads of COLS columns together, so that they overlap in flight instead of each
+    // column waiting behind the previous column's arithmetic and stores. Same operations and
+    // order per element as the loop below, which remains for other shapes.
+    constexpr int COLS = 6;
+    int d0 = threadIdx.x;
+    if (num_streams == 3) {
+        for (; d0 + (COLS - 1) * BLOCK_THREADS < D; d0 += COLS * BLOCK_THREADS) {
+            __nv_bfloat16 sv[3][COLS], uv[COLS], ev[COLS];
+            #pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                const int d = d0 + j * BLOCK_THREADS;
+                #pragma unroll
+                for (int s = 0; s < 3; ++s) sv[s][j] = row_streams[static_cast<int64_t>(s) * D + d];
+                if constexpr (DO_WRITE) uv[j] = row_upd[d];
+                if constexpr (DO_WRITE && HAS_EXTRA) ev[j] = row_ext[d];
+            }
+            #pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                const int d = d0 + j * BLOCK_THREADS;
+                float upd_val = 0.0f;
+                if constexpr (DO_WRITE) upd_val = __bfloat162float(uv[j]);
+                if constexpr (DO_WRITE && HAS_EXTRA) upd_val += __bfloat162float(ev[j]);
+                float m1 = 0.0f;
+                float m2 = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    float xv = __bfloat162float(sv[s][j]);
+                    if constexpr (DO_WRITE) {
+                        __nv_bfloat16 x_bf = __float2bfloat16(fmaf(upd_val, s_write[s], xv * s_ret[s]));
+                        row_streams[static_cast<int64_t>(s) * D + d] = x_bf;
+                        xv = __bfloat162float(x_bf);
+                    }
+                    if constexpr (DO_READ1) m1 = fmaf(s_r1[s], xv, m1);
+                    if constexpr (DO_READ2) m2 = fmaf(s_r2[s], xv, m2);
+                }
+                if constexpr (DO_READ1) {
+                    __nv_bfloat16 b1 = __float2bfloat16(m1);
+                    float x1 = __bfloat162float(b1);
+                    if (d < 3072) s_mix1[d] = b1;
+                    ss1 += x1 * x1;
+                }
+                if constexpr (DO_READ2) {
+                    __nv_bfloat16 b2 = __float2bfloat16(m2);
+                    float x2 = __bfloat162float(b2);
+                    if (d < 3072) s_mix2[d] = b2;
+                    ss2 += x2 * x2;
+                }
+            }
+        }
+    }
+    for (int d = d0; d < D; d += BLOCK_THREADS) {
         float upd_val = 0.0f;
         if constexpr (DO_WRITE) {
             upd_val = __bfloat162float(row_upd[d]);

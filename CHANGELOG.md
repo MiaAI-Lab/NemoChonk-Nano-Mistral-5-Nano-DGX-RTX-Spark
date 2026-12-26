@@ -2,6 +2,11 @@
 
 All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)** are documented in this file.
 
+## Unreleased
+
+### Changed
+- **Batched loads in the wide-residual write/read/norm kernel:** `wide_write_dual_read_rmsnorm_kernel` issues the loads of 6 columns together instead of one column at a time. Output bits are unchanged.
+
 ## v1.03 — 2026-12-23
 
 ### Added
