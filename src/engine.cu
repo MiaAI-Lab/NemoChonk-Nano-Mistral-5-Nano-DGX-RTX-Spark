@@ -5697,48 +5697,41 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             st.cur_pos = pos_before[b] + committed_count[b];
 
-            // Schedule exact MTP KV catch-up rows (so smqa_kv_cache[8] has ZERO holes & NEVER desyncs!)
+            // A stopped lane can still publish its committed prefix. Fill the same
+            // MTP rows as a continuing lane before finish_session saves the checkpoint.
             if (sess.mtp_synced && max_mtp_k > 0) {
-                if (!stopped) {
-                    if (used_copy_draft[b]) {
-                        int c = committed_count[b];
-                        catchup_lanes.push_back(SpecLane{s, total_catchup_rows, c, mtp_base_pos[b]});
+                if (used_copy_draft[b]) {
+                    int c = committed_count[b];
+                    catchup_lanes.push_back(SpecLane{s, total_catchup_rows, c, mtp_base_pos[b]});
+                    NC_CUDA_CHECK(cudaMemcpyAsync(
+                        scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows) * D,
+                        sess.d_mtp_hidden, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                    if (c > 1) {
                         NC_CUDA_CHECK(cudaMemcpyAsync(
-                            scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows) * D,
-                            sess.d_mtp_hidden, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-                        if (c > 1) {
-                            NC_CUDA_CHECK(cudaMemcpyAsync(
-                                scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + 1) * D,
-                                scratch_.final_hidden + static_cast<size_t>(r0) * D,
-                                static_cast<size_t>(c - 1) * dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-                        }
-                        for (int j = 0; j < c; ++j) h_catchup_toks.push_back(verify_window[b][j]);
-                        total_catchup_rows += c;
-                    } else if (k == 0) {
-                        catchup_lanes.push_back(SpecLane{s, total_catchup_rows, 1, mtp_base_pos[b]});
-                        NC_CUDA_CHECK(cudaMemcpyAsync(
-                            scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows) * D,
-                            sess.d_mtp_hidden, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-                        h_catchup_toks.push_back(verify_window[b][0]);
-                        total_catchup_rows += 1;
-                    } else if (last_slot == k) {
-                        // All k GPU drafts accepted: write the (k+1)-th MTP KV row (final_hidden[r0+k-1], verify_window[k])!
-                        catchup_lanes.push_back(SpecLane{s, total_catchup_rows, 1, mtp_base_pos[b] + k});
-                        NC_CUDA_CHECK(cudaMemcpyAsync(
-                            scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows) * D,
-                            scratch_.final_hidden + static_cast<size_t>(r0 + k - 1) * D,
-                            dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
-                        h_catchup_toks.push_back(verify_window[b][k]);
-                        total_catchup_rows += 1;
+                            scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows + 1) * D,
+                            scratch_.final_hidden + static_cast<size_t>(r0) * D,
+                            static_cast<size_t>(c - 1) * dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
                     }
-                    st.mtp_pos = mtp_base_pos[b] + committed_count[b];
-                } else {
-                    if (used_copy_draft[b] || k == 0 || last_slot == k) {
-                        sess.mtp_synced = false; // Terminal stop skipped catch-up; mark unsynced for gen_ckpt safety
-                    } else {
-                        st.mtp_pos = mtp_base_pos[b] + committed_count[b];
-                    }
+                    for (int j = 0; j < c; ++j) h_catchup_toks.push_back(verify_window[b][j]);
+                    total_catchup_rows += c;
+                } else if (k == 0) {
+                    catchup_lanes.push_back(SpecLane{s, total_catchup_rows, 1, mtp_base_pos[b]});
+                    NC_CUDA_CHECK(cudaMemcpyAsync(
+                        scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows) * D,
+                        sess.d_mtp_hidden, dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                    h_catchup_toks.push_back(verify_window[b][0]);
+                    total_catchup_rows += 1;
+                } else if (last_slot == k) {
+                    // All k GPU drafts accepted: write the (k+1)-th MTP KV row (final_hidden[r0+k-1], verify_window[k])!
+                    catchup_lanes.push_back(SpecLane{s, total_catchup_rows, 1, mtp_base_pos[b] + k});
+                    NC_CUDA_CHECK(cudaMemcpyAsync(
+                        scratch_.mtp_prev_h + static_cast<size_t>(total_catchup_rows) * D,
+                        scratch_.final_hidden + static_cast<size_t>(r0 + k - 1) * D,
+                        dim_bytes, cudaMemcpyDeviceToDevice, main_stream_));
+                    h_catchup_toks.push_back(verify_window[b][k]);
+                    total_catchup_rows += 1;
                 }
+                st.mtp_pos = mtp_base_pos[b] + committed_count[b];
             }
         }
 
