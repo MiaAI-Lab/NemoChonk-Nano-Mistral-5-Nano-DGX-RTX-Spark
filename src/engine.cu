@@ -920,6 +920,11 @@ void NemoChonkEngine::run_prefill_dense_linear(
     bool accumulate_y,
     cudaStream_t stream)
 {
+    // Dual trunk weights (TRUNK_QUANT=mxfp4): decode-sized batches up to 32 rows use the MXFP4 copy.
+    if (M > 0 && M <= 32 && W.data_mx4 != nullptr && W.scale_mx4 != nullptr) {
+        launch_linear(lt_handle_, X_bf16, W, Y, scratch_.w_dequant, scratch_.w_dequant_bytes, M, accumulate_y, stream);
+        return;
+    }
     if (M > 16 && (dense_prefill_mx8_mask_ & family_bit) != 0 &&
         W.mode == WeightQuantMode::MXFP8 && W.scale_lt != nullptr &&
         scratch_.act_fp8 != nullptr && scratch_.act_scale_lt != nullptr)
