@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "nc_config.h"
+#include "nc_copy_draft.h"
 
 #define NC_CUDA_CHECK(call)                                                      \
     do {                                                                         \
@@ -301,21 +302,21 @@ struct SequenceState {
     //   ssm_backup: [32, 24, 64, 128] FP32 (for instant MTP verify rollback of rejected draft tokens)
     static constexpr int CONV_DIM  = 3072 + 9216 + 4608; // 16896
     static constexpr int CONV_HIST = 3;                  // kernel_size - 1
-    static constexpr int GDP_RING_SLOTS = 5;             // 5-slot conv ring (zero-copy rollback)
-    static constexpr int GDP_SPEC_MAX   = 3;             // max speculative rows t=1..3 per step
+    static constexpr int GDP_RING_SLOTS = 9;             // committed state + one per verified row (zero-copy rollback)
+    static constexpr int GDP_SPEC_MAX   = LONG_COPY_MAX; // max speculative rows per step (MTP uses 3)
     static constexpr size_t CONV_LAYER_ELEMS = static_cast<size_t>(CONV_DIM) * CONV_HIST;
     static constexpr size_t SSM_LAYER_ELEMS  = 24ULL * 64ULL * 128ULL;
     // Round 5 Bet 3 (Variant B1): Compact FP32 rank-one replay record per (spec_row, layer):
     //   g_exp[24] (24) + k_norm[24,3,128] (9216) + d_v[24,3,64] (4608) = 13,848 floats (55,392 B)
-    //   2 ping-pong banks x 3 spec rows x 32 layers = 10.14 MiB/slot (saves 343.4 MiB across 4 slots!)
+    //   2 ping-pong banks x 7 spec rows x 32 layers = 23.7 MiB/slot
     static constexpr size_t SSM_REPLAY_LAYER_FLOATS = 24ULL + 24ULL * 3ULL * 128ULL + 24ULL * 3ULL * 64ULL;
     static constexpr size_t SSM_REPLAY_BANK_FLOATS  = static_cast<size_t>(GDP_SPEC_MAX) * 32ULL * SSM_REPLAY_LAYER_FLOATS;
 
-    __nv_bfloat16* gdp_conv_ring  = nullptr; // [5, 32, CONV_DIM, 3]
+    __nv_bfloat16* gdp_conv_ring  = nullptr; // [GDP_RING_SLOTS, 32, CONV_DIM, 3]
     float*         gdp_ssm_anchor = nullptr; // [32, 24, 64, 128] (1 canonical anchor slab = 24 MiB/slot!)
-    float*         gdp_ssm_replay = nullptr; // [2, 3, 32, 13848] (2 ping-pong B1 replay banks = 10.14 MiB/slot!)
-    int     gdp_committed_buf     = 0;       // Active committed conv ring index in 0..4
-    uint8_t gdp_pending_tau       = 0;       // 0..3 accepted spec rows pending deferred replay into anchor
+    float*         gdp_ssm_replay = nullptr; // [2, GDP_SPEC_MAX, 32, 13848] (2 ping-pong B1 replay banks)
+    int     gdp_committed_buf     = 0;       // Active committed conv ring index
+    uint8_t gdp_pending_tau       = 0;       // accepted spec rows pending deferred replay into anchor
     uint8_t gdp_replay_read_bank  = 0;       // 0 or 1: bank holding pending replay records
 
     __nv_bfloat16* gdp_conv_state_ptr() const {

@@ -2894,21 +2894,23 @@ static DsaDecodeArena g_dsa_dec;
 
 // 2B.1: Cooperative K-Reuse Native FP8 TC Decode Indexer
 // Grid: dim3(ctas_per_lane, num_lanes), Block: 128 threads (4 warps)
-// Loads ALL R=1..4 query rows of lane l ONCE into s_Q[16][128], streams BK=32 keys from IndexPage!
+// Loads up to 4 query rows of lane l, from row_off, ONCE into s_Q[16][128], streams BK=32 keys from IndexPage!
 __global__ void dsa_indexer_score_lanes_dev_wide_kernel(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ weights,
     const SmqaLaneBatch* __restrict__ d_batch,
     int cache_layer_idx,
     float* __restrict__ scores,
-    int topk)
+    int topk,
+    int row_off)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int l = blockIdx.y;
     if (l >= batch.num_lanes) return;
-    int R = batch.rows[l];
+    int R = batch.rows[l] - row_off;
     if (R <= 0) return;
-    int start_pos = batch.start_pos[l];
+    if (R > 4) R = 4;
+    int start_pos = batch.start_pos[l] + row_off;
     int lane_max_valid = start_pos + R;
     if (lane_max_valid <= topk) return;
 
@@ -2916,7 +2918,7 @@ __global__ void dsa_indexer_score_lanes_dev_wide_kernel(
     int tile_start  = blockIdx.x;
     if (tile_start >= total_tiles) return;
 
-    int row0 = batch.row0[l];
+    int row0 = batch.row0[l] + row_off;
     int score_stride = batch.score_stride;
     const uint8_t* idx_layer = batch.idx_cache[l] +
         static_cast<size_t>(cache_layer_idx) * idx_aligned_layer_bytes(batch.kv_layer_stride_rows);
@@ -4710,7 +4712,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     }
 
     int eff_rows = (total_rows > 0) ? total_rows : (num_lanes * max_rows);
-    bool can_wide = (s_decode_dsa_wide != 0) && (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 4);
+    bool can_wide = (s_decode_dsa_wide != 0) && (eff_rows <= DEC_MAX_ROWS);
     if (can_wide && !g_dsa_dec.ready) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
@@ -4721,17 +4723,19 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     }
 
     if (can_wide) {
-        // 2B.1: Cooperative K-Reuse Native FP8 TC Decode Indexer (loads IndexPage ONCE across R=1..4 rows!)
+        // 2B.1: Cooperative K-Reuse Native FP8 TC Decode Indexer (loads IndexPage ONCE per 4 rows of a lane!)
         int ctas_per_lane = (g_dsa_dec.sm_count + num_lanes - 1) / num_lanes;
         if (ctas_per_lane < 16) ctas_per_lane = 16;
         if (ctas_per_lane > 48) ctas_per_lane = 48;
         dim3 score_grid(ctas_per_lane, num_lanes);
-        if (s_dsa_shared_prefix != 0 && d_shared_plan != nullptr) {
+        if (s_dsa_shared_prefix != 0 && d_shared_plan != nullptr && max_rows <= 4) {
             dsa_indexer_score_lanes_dev_shared_kernel<<<score_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, d_shared_plan, cache_layer_idx, score_scratch, topk);
         } else {
-            dsa_indexer_score_lanes_dev_wide_kernel<<<score_grid, 128, 0, stream>>>(
-                q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
+            for (int row_off = 0; row_off < max_rows; row_off += 4) {
+                dsa_indexer_score_lanes_dev_wide_kernel<<<score_grid, 128, 0, stream>>>(
+                    q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk, row_off);
+            }
         }
 
         // 2B.2: Fixed-Grid 11-Bit Striped Parallel Radix Selector (16 stripes/row, 2 passes in L2!)

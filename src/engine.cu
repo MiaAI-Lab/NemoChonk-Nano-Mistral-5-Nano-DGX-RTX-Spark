@@ -317,7 +317,7 @@ void NemoChonkEngine::allocate_scratchpads() {
     // Round 8 W2A: Expand verify rows to R <= 32 (C=16 K=1) while keeping MAX_SLOTS=16!
     const int max_slots_i     = std::max(1, static_cast<int>(slots_.size()));
     const int max_logits_rows = 32;
-    const int max_win_slots   = std::max(32, max_slots_i * 4);
+    const int max_win_slots   = std::max(32, max_slots_i * WIN_STRIDE);
     const size_t max_draft_prob_rows = 3ULL; // Only used by single-slot generate()
 
     scratch_.d_tokens       = static_cast<int*>(alloc(B * sizeof(int)));
@@ -976,7 +976,7 @@ void NemoChonkEngine::run_gdp_layer(
                   scratch_.w_dequant, scratch_.w_dequant_bytes, T, false, main_stream_);
 
     // 3. Causal conv1d (k=4) + SiLU + 4. Rank-3 Householder GDP
-    //    When record_spec_snapshots && T > 1: writes post-token states into 5-slot ring (0-copy rollback!)
+    //    When record_spec_snapshots && T > 1: writes post-token states into the ring (0-copy rollback!)
     if (record_spec_snapshots && T > 1) {
         GdpRingLaneBatch batch{};
         batch.num_lanes        = 1;
@@ -1054,7 +1054,7 @@ void NemoChonkEngine::run_gdp_layer_lanes(
     launch_linear(lt_handle_, normed_in, gdp.w_decay_beta, scratch_.gdp_dec_beta,
                   scratch_.w_dequant, scratch_.w_dequant_bytes, total_rows, false, main_stream_);
 
-    // P1.1: Batched single-launch multi-lane GDP conv1d + Rank-3 Householder with 0-copy 5-slot ring rotation!
+    // P1.1: Batched single-launch multi-lane GDP conv1d + Rank-3 Householder with 0-copy ring rotation!
     GdpRingLaneBatch batch{};
     batch.num_lanes = num_lanes;
     for (int l = 0; l < num_lanes; ++l) {
@@ -1608,6 +1608,7 @@ void NemoChonkEngine::build_dsa_shared_plan(
     for (int l = 0; l < B; ++l) {
         int R = sb.rows[l];
         int sp = sb.start_pos[l];
+        if (R > 4) return; // a span holds 4 query rows; the wide path splits longer lanes
         if (R <= 0 || sp + R <= topk || !sb.page_table[l]) continue;
         int sid = lane_slot_ids[l];
         if (sid < 0 || sid >= static_cast<int>(kv_pool_.slot_pages.size())) continue;
@@ -2598,7 +2599,7 @@ void NemoChonkEngine::publish_global_prefix(
 
 void NemoChonkEngine::commit_gdp_spec_snapshot(int accepted_idx, int slot_idx) {
     // Round 5 Bet 3: Zero-copy conv ring rotation + Anchored Deferred B1 SSM Replay state transition!
-    // Row 0 is already anchored in gdp_ssm_anchor; accepted_idx (0..3) spec rows in (read_bank^1)
+    // Row 0 is already anchored in gdp_ssm_anchor; accepted_idx spec rows in (read_bank^1)
     // will be replayed into gdp_ssm_anchor on the next step (or flushed before checkpoint/prefill).
     auto& st = slots_[slot_idx];
     st.gdp_committed_buf    = (st.gdp_committed_buf + 1 + accepted_idx) % SequenceState::GDP_RING_SLOTS;
@@ -2906,7 +2907,7 @@ GenerationStats NemoChonkEngine::generate(
             stats.mtp_drafted += mtp_k;
             stats.mtp_accepted += accepted;
 
-            // Rotate 5-slot GDP ring buffer to exact committed state (0 bytes copied!)
+            // Rotate GDP ring buffer to exact committed state (0 bytes copied!)
             commit_gdp_spec_snapshot(last_commit_slot, SLOT);
             // Exact invariant: st.mtp_pos == st.cur_pos - 1 ALWAYS!
             st.cur_pos = pos_before + last_commit_slot + 1;
@@ -3818,6 +3819,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         int copy_cooldown        = 0;
         int copy_long_miss       = 0; // Round 3 Bet 3.2: independent cooldown for >=4-gram matches
         int copy_long_cooldown   = 0;
+        bool last_copy_whole     = false; // the previous step accepted every copied draft
         int plain_probe_count    = 0;
         size_t pred_cursor       = 0;
 
@@ -4904,15 +4906,20 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const char* e = std::getenv("NC_PV_TELEMETRY");
             return e ? (std::atoi(e) != 0) : false; // Round 4 Step 0 zero-sync sibling oracle & MoE uniq telemetry
         }();
+        static const int env_long_copy = []() {
+            const char* e = std::getenv("NC_LONG_COPY");
+            return e ? std::atoi(e) : LONG_COPY_MAX; // drafts after a long match; 0..3 = off
+        }();
         const bool can_use_pca = env_use_pca && weights_.pca_draft_head.enabled;
         const bool use_pca_for_alloc = can_use_pca && (B <= env_pca_max_b || !has_mxfp4_draft);
 
         // 3.1 Plan per-lane copy-drafts + TensorFold roofline heterogeneous draft depths
-        std::vector<std::array<int32_t, 4>> verify_window(B);
+        std::vector<std::array<int32_t, WIN_STRIDE>> verify_window(B);
         std::vector<int> pos_before(B, 0);
         std::vector<int> mtp_base_pos(B, 0);
         std::vector<bool> used_copy_draft(B, false);
         std::vector<int> copy_match_lens(B, 0);
+        std::vector<int> copy_found(B, 0);
         std::vector<bool> use_stochastic_spec(B, false);
         std::vector<LaneDepthInput> depth_in(B);
 
@@ -4929,6 +4936,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                       (can_use_pca || has_mxfp4_draft));
 
             int kv_headroom = std::max(0, std::min(max_mtp_k, st.max_seq_len - st.cur_pos - 2));
+            const int room = st.max_seq_len - st.cur_pos - 2;
             int ck = 0;
             int mlen = 0;
             bool allow_copy = params.greedy || env_stoch_copy;
@@ -4938,8 +4946,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 if (max_mtp_k > 0 && allow_copy && kv_headroom > 0 && (allow_short || allow_long)) {
                     ck = try_copy_draft_hierarchical(
                         sess.req.prediction_ids, sess.pred_cursor,
-                        sess.committed_tokens, sess.cur_tok, std::min(max_mtp_k, kv_headroom),
+                        sess.committed_tokens, sess.cur_tok, std::min(LONG_COPY_MAX, room),
                         allow_short, allow_long, &verify_window[b][1], mlen);
+                    copy_found[b] = ck;
+                    ck = std::min(ck, kv_headroom);
                 }
                 if (sess.copy_cooldown > 0) sess.copy_cooldown--;
                 if (sess.copy_long_cooldown > 0) sess.copy_long_cooldown--;
@@ -4981,6 +4991,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 env_pca_max_b, weights_.pca_draft_head.rank, env_pca_k, env_mtp_cache_only, used_k);
         } else {
             allocate_multi_stream_depths(depth_in, max_mtp_k, device_.is_spark, use_pca_for_alloc, used_k);
+        }
+
+        if (depth_in[0].copy_k > 0) {
+            const auto& st = slots_[dec_slots[0]];
+            used_k[0] = long_copy_depth(env_long_copy, B, max_mtp_k, used_k[0], copy_found[0],
+                                        copy_match_lens[0], active[dec_slots[0]]->last_copy_whole,
+                                        st.max_seq_len - st.cur_pos - 2);
         }
 
         int max_gpu_draft_k = 0;
@@ -5040,13 +5057,13 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
         const int stride_map = scratch_.max_win_slots;
         for (int b = 0; b < B; ++b) {
-            for (int i = 0; i < 4; ++i) {
-                scratch_.h_pin_win[b * 4 + i] = verify_window[b][i];
+            for (int i = 0; i < WIN_STRIDE; ++i) {
+                scratch_.h_pin_win[b * WIN_STRIDE + i] = verify_window[b][i];
             }
         }
         NC_CUDA_CHECK(cudaMemcpyAsync(
             scratch_.d_verify_window, scratch_.h_pin_win,
-            static_cast<size_t>(B * 4) * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
+            static_cast<size_t>(B * WIN_STRIDE) * sizeof(int32_t), cudaMemcpyHostToDevice, main_stream_));
 
         // Zero active 32 KiB support bitsets + counts ONCE before any draft step (static & graph-safe!)
         if (any_sparse_draft) {
@@ -5084,7 +5101,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     if (!used_copy_draft[b] && d < used_k[b]) {
                         int ai = static_cast<int>(active_b.size());
                         active_b.push_back(b);
-                        h_map_d[ai] = b * 4 + d;
+                        h_map_d[ai] = b * WIN_STRIDE + d;
                         draft_lanes.push_back(SpecLane{dec_slots[b], ai, 1, mtp_base_pos[b] + d});
                         NC_CUDA_CHECK(cudaMemcpyAsync(
                             scratch_.mtp_hidden + static_cast<size_t>(ai) * D,
@@ -5095,7 +5112,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                         const auto& params = sess.req.params;
                         DraftLaneDesc dd{};
                         dd.prop_slot    = use_stochastic_spec[b] ? (b * 3 + d) : -1;
-                        dd.out_win_idx  = b * 4 + d + 1;
+                        dd.out_win_idx  = b * WIN_STRIDE + d + 1;
                         dd.logical_lane = b;
                         dd.draft_depth  = d;
                         dd.temperature  = use_stochastic_spec[b]
@@ -5288,7 +5305,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             int w = used_k[b] + 1;
             verify_lanes[b] = SpecLane{dec_slots[b], total_rows, w, pos_before[b]};
             for (int i = 0; i < w; ++i) {
-                h_pack_map[total_rows + i] = b * 4 + i;
+                h_pack_map[total_rows + i] = b * WIN_STRIDE + i;
             }
             total_rows += w;
         }
@@ -5316,7 +5333,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             ld.k           = k;
             ld.prop_mode   = prop_mode;
             ld.prop_base   = b * 3;
-            ld.win_base    = b * 4;
+            ld.win_base    = b * WIN_STRIDE;
             ld.temperature = params.temperature;
             ld.min_p       = params.min_p;
             ld.greedy      = is_greedy ? 1 : 0;
@@ -5330,7 +5347,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 rd.row_pos       = i;
                 rd.prop_mode     = (i < k) ? prop_mode : 0;
                 rd.prop_slot     = (i < k && prop_mode == 2) ? (b * 3 + i) : -1;
-                rd.draft_win_idx = (i < k) ? (b * 4 + i + 1) : -1;
+                rd.draft_win_idx = (i < k) ? (b * WIN_STRIDE + i + 1) : -1;
                 rd.temperature   = params.temperature;
                 rd.min_p         = params.min_p;
                 rd.greedy        = is_greedy ? 1 : 0;
@@ -5498,7 +5515,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         if (max_gpu_draft_k > 0) {
             NC_CUDA_CHECK(cudaMemcpyAsync(scratch_.h_pin_win, scratch_.d_verify_window,
-                                          static_cast<size_t>(B * 4) * sizeof(int32_t),
+                                          static_cast<size_t>(B * WIN_STRIDE) * sizeof(int32_t),
                                           cudaMemcpyDeviceToHost, main_stream_));
         }
         NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
@@ -5576,7 +5593,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             for (int b = 0; b < B; ++b) {
                 if (!used_copy_draft[b]) {
                     for (int i = 1; i <= used_k[b]; ++i) {
-                        verify_window[b][i] = scratch_.h_pin_win[b * 4 + i];
+                        verify_window[b][i] = scratch_.h_pin_win[b * WIN_STRIDE + i];
                     }
                 }
             }
@@ -5636,6 +5653,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             lane_stopped[b]     = stopped;
 
             sess.stats.mtp_cycles++;
+            sess.last_copy_whole = used_copy_draft[b] && k > 0 && accepted == k;
             if (k > 0) {
                 if (used_copy_draft[b]) {
                     sess.stats.copy_draft_proposed += k;

@@ -6314,6 +6314,222 @@ void test_round10_dsa_shared_prefix(cudaStream_t stream) {
 
 } // namespace
 
+// ----------------------------------------------------------------------------
+// Long copy drafts: one lane with 7 drafts (8 rows)
+// ----------------------------------------------------------------------------
+void test_long_copy_rollback(cudaStream_t stream) {
+    constexpr int T = LONG_COPY_MAX + 1, GDP = 3, START = 6; // the ring wraps
+    constexpr size_t CONV = SequenceState::CONV_LAYER_ELEMS, SSM = SequenceState::SSM_LAYER_ELEMS;
+    constexpr int DIM = SequenceState::CONV_DIM;
+    std::mt19937 rng(7007);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    auto random_bf16 = [&](size_t n) {
+        std::vector<__nv_bfloat16> h(n);
+        for (auto& v : h) v = __float2bfloat16(dist(rng));
+        __nv_bfloat16* d = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&d, n * 2));
+        NC_CUDA_CHECK(cudaMemcpy(d, h.data(), n * 2, cudaMemcpyHostToDevice));
+        return d;
+    };
+    auto *qkv = random_bf16(size_t(T) * 18432), *w = random_bf16(size_t(DIM) * 4), *db = random_bf16(T * 96);
+    auto *a_log = random_bf16(24), *dt = random_bf16(24);
+    __nv_bfloat16 *ring, *conv_ref, *conv_out, *out;
+    float *anchor, *replay, *ssm_ref;
+    const size_t ring_bytes = size_t(SequenceState::GDP_RING_SLOTS) * 32 * CONV * 2;
+    const size_t replay_bytes = 2 * SequenceState::SSM_REPLAY_BANK_FLOATS * 4;
+    NC_CUDA_CHECK(cudaMalloc(&ring, ring_bytes));
+    NC_CUDA_CHECK(cudaMalloc(&anchor, 32 * SSM * 4));
+    NC_CUDA_CHECK(cudaMalloc(&replay, replay_bytes));
+    NC_CUDA_CHECK(cudaMalloc(&conv_ref, CONV * 2));
+    NC_CUDA_CHECK(cudaMalloc(&ssm_ref, SSM * 4));
+    NC_CUDA_CHECK(cudaMalloc(&conv_out, size_t(T) * DIM * 2));
+    NC_CUDA_CHECK(cudaMalloc(&out, size_t(T) * 24 * 64 * 2));
+
+    double conv_err = 0.0, ssm_err = 0.0;
+    for (int accepted : {0, 3, 4, 7}) {
+        NC_CUDA_CHECK(cudaMemset(ring, 0, ring_bytes));
+        NC_CUDA_CHECK(cudaMemset(anchor, 0, 32 * SSM * 4));
+        NC_CUDA_CHECK(cudaMemset(replay, 0, replay_bytes));
+        NC_CUDA_CHECK(cudaMemset(conv_ref, 0, CONV * 2));
+        NC_CUDA_CHECK(cudaMemset(ssm_ref, 0, SSM * 4));
+        GdpRingLaneBatch batch{};
+        batch.num_lanes = 1;
+        batch.rows[0] = T;
+        batch.committed_buf[0] = START;
+        batch.write_ring[0] = 1;
+        batch.conv_ring[0] = ring;
+        batch.ssm_anchor[0] = anchor;
+        batch.ssm_replay[0] = replay;
+        launch_gdp_causal_conv1d_silu_lanes(qkv, 18432, w, batch, GDP, conv_out, DIM, stream);
+        launch_gdp_householder3_recurrent_lanes(conv_out, db, a_log, dt, batch, GDP, out, stream);
+        launch_gdp_flush_pending_ssm(anchor, replay, 1, accepted, stream);
+        // Reference: only the committed rows ever ran.
+        launch_gdp_causal_conv1d_silu(qkv, 18432, w, conv_ref, nullptr, conv_out, accepted + 1, DIM, stream);
+        launch_gdp_householder3_recurrent(conv_out, db, a_log, dt, ssm_ref, nullptr, out, accepted + 1, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const int slot = (START + 1 + accepted) % SequenceState::GDP_RING_SLOTS;
+        std::vector<__nv_bfloat16> cr(CONV), cg(CONV);
+        std::vector<float> sr(SSM), sg(SSM);
+        NC_CUDA_CHECK(cudaMemcpy(cr.data(), conv_ref, CONV * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(cg.data(), ring + (size_t(slot) * 32 + GDP) * CONV, CONV * 2, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(sr.data(), ssm_ref, SSM * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(sg.data(), anchor + GDP * SSM, SSM * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < CONV; ++i)
+            conv_err = std::max(conv_err, std::abs(double(__bfloat162float(cr[i])) - __bfloat162float(cg[i])));
+        for (size_t i = 0; i < SSM; ++i) ssm_err = std::max(ssm_err, std::abs(double(sr[i]) - sg[i]));
+    }
+    check_pass("Long copy: conv rollback, 8 rows", conv_err == 0.0, conv_err);
+    check_pass("Long copy: SSM rollback, 8 rows", ssm_err < 1e-4, ssm_err);
+    for (void* p : {(void*)qkv, (void*)w, (void*)db, (void*)a_log, (void*)dt, (void*)ring, (void*)conv_ref,
+                    (void*)conv_out, (void*)out, (void*)anchor, (void*)replay, (void*)ssm_ref}) cudaFree(p);
+}
+
+void test_long_copy_verify(cudaStream_t stream) {
+    constexpr int V = 512, K = LONG_COPY_MAX, R = K + 1, TRIALS = 4000;
+    float* d_lgt;
+    int32_t *d_win, *d_acc, *d_tok;
+    ParallelVerifyRowDesc* d_rows;
+    ParallelVerifyLaneDesc* d_lane;
+    ParallelVerifyScratch pv{};
+    SparseDraftArena arena{}; // copies never read it
+    pv.max_rows = R;
+    const size_t tiles = size_t(R) * PARALLEL_VERIFY_TILES;
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_max, tiles * 4));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_argmax, tiles * 4));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_z_in, tiles * 8));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_z_out, tiles * 8));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_best_key, tiles * 8));
+    NC_CUDA_CHECK(cudaMalloc(&pv.tile_best_id, tiles * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_lgt, R * V * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_win, R * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_acc, 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_tok, 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_rows, R * sizeof(ParallelVerifyRowDesc)));
+    NC_CUDA_CHECK(cudaMalloc(&d_lane, sizeof(ParallelVerifyLaneDesc)));
+
+    auto verify = [&](bool greedy, uint64_t step, int32_t& acc, int32_t& tok) {
+        const int mode = greedy ? 0 : 1;
+        ParallelVerifyLaneDesc ld{0, K, mode, 0, 0, 1.0f, 0.0f, greedy, 4242ULL, step};
+        ParallelVerifyRowDesc rd[R];
+        for (int i = 0; i < R; ++i)
+            rd[i] = ParallelVerifyRowDesc{0, i, -1, i < K ? mode : 0, i < K ? i + 1 : -1, 1.0f, 0.0f, greedy, 4242ULL, step};
+        NC_CUDA_CHECK(cudaMemcpy(d_lane, &ld, sizeof(ld), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(d_rows, rd, sizeof(rd), cudaMemcpyHostToDevice));
+        launch_parallel_block_verify(d_lgt, R, 1, V, d_rows, d_lane, arena, d_win, pv, d_acc, d_tok, true, stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        NC_CUDA_CHECK(cudaMemcpy(&acc, d_acc, 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(&tok, d_tok, 4, cudaMemcpyDeviceToHost));
+    };
+
+    // Row i wants token 10 + i. The copy goes wrong after `good` tokens.
+    int bad = 0;
+    std::vector<float> lgt(R * V, -100.0f);
+    for (int i = 0; i < R; ++i) lgt[i * V + 10 + i] = 0.0f;
+    NC_CUDA_CHECK(cudaMemcpy(d_lgt, lgt.data(), lgt.size() * 4, cudaMemcpyHostToDevice));
+    for (int good = 0; good <= K; ++good) {
+        int32_t win[R] = {};
+        for (int i = 0; i < K; ++i) win[i + 1] = (i < good) ? 10 + i : 400;
+        NC_CUDA_CHECK(cudaMemcpy(d_win, win, sizeof(win), cudaMemcpyHostToDevice));
+        for (bool greedy : {true, false}) {
+            int32_t acc = -1, tok = -1;
+            verify(greedy, good + 1, acc, tok);
+            if (acc != good || tok != 10 + good) ++bad;
+        }
+    }
+    check_pass("Long copy: accepted prefix and next token, k=7", bad == 0, bad, "bad");
+
+    // Every row gives the copied token 0.9, so the mean accepted length is the sum of 0.9^i.
+    std::fill(lgt.begin(), lgt.end(), -100.0f);
+    int32_t win[R] = {};
+    double want = 0.0, p = 1.0, sum = 0.0;
+    for (int i = 0; i < R; ++i) { lgt[i * V + 1] = std::log(0.9f); lgt[i * V + 2] = std::log(0.1f); }
+    for (int i = 0; i < K; ++i) { win[i + 1] = 1; p *= 0.9; want += p; }
+    NC_CUDA_CHECK(cudaMemcpy(d_lgt, lgt.data(), lgt.size() * 4, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_win, win, sizeof(win), cudaMemcpyHostToDevice));
+    for (int t = 0; t < TRIALS; ++t) {
+        int32_t acc = 0, tok = 0;
+        verify(false, t + 1, acc, tok);
+        sum += acc;
+        if (acc < K && tok != 2) ++bad; // a rejected copy must not come back
+    }
+    check_pass("Long copy: sampled acceptance, k=7", bad == 0 && std::abs(sum / TRIALS - want) < 0.2, sum / TRIALS - want, "mean_diff");
+    for (void* q : {(void*)pv.tile_max, (void*)pv.tile_argmax, (void*)pv.tile_z_in, (void*)pv.tile_z_out,
+                    (void*)pv.tile_best_key, (void*)pv.tile_best_id, (void*)d_lgt, (void*)d_win, (void*)d_acc,
+                    (void*)d_tok, (void*)d_rows, (void*)d_lane}) cudaFree(q);
+}
+
+void test_long_copy_dsa(cudaStream_t stream) {
+    constexpr int TOPK = 2048, L = 16384, R = LONG_COPY_MAX + 1;
+    std::mt19937 rng(8008);
+    std::normal_distribution<float> nd(0.0f, 0.3f);
+    std::vector<uint8_t> idx(idx_cache_bytes_for_rows(L)), q(R * 512);
+    std::vector<float> wt(R * 4);
+    for (int p = 0; p < L; ++p) {
+        uint8_t* page = idx.data() + size_t(p >> 8) * INDEXER_PAGE_BYTES;
+        for (int d = 0; d < 128; ++d) page[(p & 255) * 128 + d] = __nv_fp8_e4m3(nd(rng)).__x;
+        reinterpret_cast<float*>(page + INDEXER_PAGE_K_BYTES)[p & 255] = 0.125f;
+    }
+    for (auto& v : q) v = __nv_fp8_e4m3(nd(rng)).__x;
+    for (auto& v : wt) v = std::abs(nd(rng));
+    uint8_t *d_idx, *d_q;
+    float *d_wt, *d_ref, *d_got;
+    int32_t *d_topk_ref, *d_topk;
+    SmqaLaneBatch* d_sb;
+    NC_CUDA_CHECK(cudaMalloc(&d_idx, idx.size()));
+    NC_CUDA_CHECK(cudaMalloc(&d_q, q.size()));
+    NC_CUDA_CHECK(cudaMalloc(&d_wt, wt.size() * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_ref, size_t(R) * L * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_got, size_t(R) * L * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_topk_ref, R * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_topk, R * TOPK * 4));
+    NC_CUDA_CHECK(cudaMalloc(&d_sb, sizeof(SmqaLaneBatch)));
+    NC_CUDA_CHECK(cudaMemcpy(d_idx, idx.data(), idx.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_q, q.data(), q.size(), cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemcpy(d_wt, wt.data(), wt.size() * 4, cudaMemcpyHostToDevice));
+
+    int bad = 0;
+    double err = 0.0;
+    for (int start : {TOPK - 4, 5001, L - R}) { // the first one crosses topk between the two passes
+        SmqaLaneBatch sb{};
+        sb.num_lanes = 1; sb.max_rows = R; sb.total_rows = R;
+        sb.score_stride = L; sb.kv_layer_stride_rows = L;
+        sb.rows[0] = R; sb.start_pos[0] = start; sb.idx_cache[0] = d_idx;
+        NC_CUDA_CHECK(cudaMemcpy(d_sb, &sb, sizeof(sb), cudaMemcpyHostToDevice));
+        launch_dsa_indexer_score_topk_lanes(d_q, d_wt, sb, d_ref, int64_t(R) * L, d_topk_ref, TOPK, stream);
+        launch_dsa_indexer_score_topk_lanes_dev(d_q, d_wt, d_sb, 1, R, 0, true, d_got, d_topk, TOPK, stream, R);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> ref(size_t(R) * L), got(size_t(R) * L);
+        std::vector<int32_t> top(R * TOPK);
+        NC_CUDA_CHECK(cudaMemcpy(ref.data(), d_ref, ref.size() * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(got.data(), d_got, got.size() * 4, cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(top.data(), d_topk, top.size() * 4, cudaMemcpyDeviceToHost));
+        const int ref_stride = (start + R + 15) / 16 * 16;
+        for (int t = 0; t < R; ++t) {
+            const int len = start + t + 1;
+            const int32_t* row = top.data() + t * TOPK;
+            std::vector<uint8_t> seen(L, 0);
+            float kth = -1e30f;
+            const float* s = ref.data() + size_t(t) * ref_stride;
+            if (len > TOPK) {
+                for (int j = 0; j < len; ++j) err = std::max(err, std::abs(double(s[j]) - got[size_t(t) * L + j]));
+                std::vector<float> sorted(s, s + len);
+                std::nth_element(sorted.begin(), sorted.begin() + TOPK - 1, sorted.end(), std::greater<float>());
+                kth = sorted[TOPK - 1];
+            }
+            for (int i = 0; i < std::min(len, TOPK); ++i) {
+                const int j = row[i];
+                if (j < 0 || j >= len || seen[j] || (len > TOPK && s[j] < kth - 1e-5f)) { ++bad; break; }
+                seen[j] = 1;
+            }
+        }
+    }
+    check_pass("Long copy: DSA scores, 8 rows", err < 1e-4, err);
+    check_pass("Long copy: DSA top-2048, 8 rows", bad == 0, bad, "bad_rows");
+    for (void* p : {(void*)d_idx, (void*)d_q, (void*)d_wt, (void*)d_ref, (void*)d_got, (void*)d_topk_ref,
+                    (void*)d_topk, (void*)d_sb}) cudaFree(p);
+}
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -6378,6 +6594,9 @@ int main(int argc, char** argv) {
     }
     test_round10_w2_kmajor(stream, run_bench);
     test_round10_dsa_shared_prefix(stream);
+    test_long_copy_rollback(stream);
+    test_long_copy_verify(stream);
+    test_long_copy_dsa(stream);
 
     cublasLtDestroy(lt);
     cudaStreamDestroy(stream);

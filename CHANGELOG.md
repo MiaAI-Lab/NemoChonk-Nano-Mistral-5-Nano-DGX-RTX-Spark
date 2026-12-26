@@ -4,8 +4,11 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 
 ## Unreleased
 
+### Added
+- **Longer copy drafts (#22):** with one decoding session, a 12-token suffix match that follows a fully accepted copy now drafts 7 tokens instead of 3 (`NC_LONG_COPY`, `0` = previous behavior). The recurrent rollback buffers grow by about 26 MiB per slot, also when it is off. The long-context DSA scorer runs once per 4 rows of a lane, so 8-row steps stay on the Tensor Core path.
+
 ### Changed
-- **Batched loads in the wide-residual write/read/norm kernel:** `wide_write_dual_read_rmsnorm_kernel` issues the loads of 6 columns together instead of one column at a time. Output bits are unchanged.
+- **Batched loads in the wide-residual write/read/norm kernel (#27):** `wide_write_dual_read_rmsnorm_kernel` issues the loads of 6 columns together instead of one column at a time. Output bits are unchanged.
 
 ## v1.03 — 2026-12-23
 
