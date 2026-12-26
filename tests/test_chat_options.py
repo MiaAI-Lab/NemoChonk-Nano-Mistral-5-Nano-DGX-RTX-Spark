@@ -109,7 +109,7 @@ class ChatOptionsTest(unittest.TestCase):
             self.assertEqual(self.engine.stream_tokens.call_args.args[0]["prompt_ids"], [42])
             self.assertNotIn("cache_before_suffix", self.engine.stream_tokens.call_args.args[0])
             self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs["reasoning_effort"],
-                             options.get("reasoning_effort", "high"))
+                             options.get("reasoning_effort") or "high")
             self.assertEqual(json.loads(data)["choices"][0]["message"]["reasoning"], "work")
         for choice in (NAMED, "required"):
             pieces = (START, *b"lookup", ARGS, "{}", EOS)
@@ -337,6 +337,89 @@ class ChatOptionsTest(unittest.TestCase):
             self.assertEqual(_parse_args(base).model_name, "custom-env-name")
             self.assertEqual(_parse_args([*base, "--model-name", "cli-name"]).model_name, "cli-name")
             self.assertEqual(_parse_args([*base, "--served-model-name", "vllm-alias"]).model_name, "vllm-alias")
+
+    def test_max_output_tokens_cli_and_validation(self):
+        base = ["--socket", "/tmp/test.sock", "--model-dir", "/tmp/model"]
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(_parse_args(base).max_output_tokens)
+            os.environ["NC_MAX_OUTPUT_TOKENS"] = "8192"
+            self.assertEqual(_parse_args(base).max_output_tokens, 8192)
+            os.environ["NC_DEFAULT_MAX_TOKENS"] = "16384"
+            self.assertEqual(_parse_args(base).max_output_tokens, 16384)
+            self.assertEqual(_parse_args([*base, "--max-output-tokens", "256"]).max_output_tokens, 256)
+            for bad in (True, 0, -1, 1.5, "oops", 2**31):
+                status, _, payload = self.post(max_tokens=bad)
+                self.assertEqual(status, 400, bad)
+                self.assertEqual(json.loads(payload)["error"]["param"], "max_tokens")
+            status, _, payload = self.post(messages=[])
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(payload)["error"]["param"], "messages")
+
+    def test_extra_thinking_disable_aliases(self):
+        for opts in (
+            {"chat_template_kwargs": {"thinking": False}},
+            {"chat_template_kwargs": {"thinking_mode": "disabled"}},
+            {"chat_template_kwargs": {"thinking_mode": "off"}},
+            {"enable_thinking": False},
+            {"thinking": False},
+            {"thinking": {"type": "disabled"}},
+        ):
+            with self.subTest(opts=opts):
+                status, _, _ = self.post(("42", EOS), **opts)
+                self.assertEqual(status, 200)
+                self.assertEqual(self.tokenizer.encode_chat.call_args.kwargs["reasoning_effort"], "low")
+                req = self.engine.stream_tokens.call_args.args[0]
+                self.assertEqual(req["prompt_ids"], [42, THINK, END_THINK])
+
+    def test_stop_sequences_non_streaming_and_streaming(self):
+        status, _, payload = self.post(("one, two, ", "three, four, fi", "ve, six"), stop=["five"])
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "one, two, three, four, ")
+
+        status, _, payload = self.post(("one, two, ", "three, four, fi", "ve, six"), stream=True, stop="five")
+        self.assertEqual(status, 200)
+        data = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+        self.assertEqual(data.pop(), b"[DONE]")
+        chunks = [json.loads(item) for item in data]
+        text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        self.assertEqual(text, "one, two, three, four, ")
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+
+    def test_text_completions_length_vs_stop(self):
+        def call_cmp(pieces, **opts):
+            self.engine = Mock()
+            self.engine.health.return_value = {"max_seq_len": 4096}
+            self.tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
+            self.tokenizer.bos_id = 1
+            self.tokenizer.eos_id = EOS
+            self.tokenizer.encode_text = Mock(return_value=[42])
+            vocab = {i: p for i, p in enumerate(pieces, start=1000) if isinstance(p, str)}
+            vocab[EOS] = "</s>"
+            self.tokenizer.decode_ids = lambda ids, **kw: "".join(vocab[i] for i in ids)
+            evs = [{"token": i if isinstance(p, str) else p} for i, p in enumerate(pieces, start=1000)]
+            evs.append({"done": True, "prompt_tokens": 2, "generated_tokens": len(pieces)})
+            self.engine.stream_tokens.return_value = evs
+            body = json.dumps({"model": "test", "prompt": "hi", **opts}).encode()
+            req = (
+                b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
+            )
+            sock = Mock()
+            sock.makefile.return_value = io.BytesIO(req + body)
+            reply = io.BytesIO()
+            sock.sendall.side_effect = reply.write
+            handler = make_handler(self.engine, self.tokenizer, "test")
+            with patch.dict(os.environ, {"API_KEY": "", "NC_API_KEY": ""}), patch.object(handler, "log_message"):
+                handler(sock, ("127.0.0.1", 1), None)
+            sock.makefile.return_value = io.BytesIO(reply.getvalue())
+            with HTTPResponse(sock) as resp:
+                resp.begin()
+                return resp.status, json.loads(resp.read())
+
+        st, d = call_cmp(("a", "b"), max_tokens=2)
+        self.assertEqual((st, d["choices"][0]["finish_reason"]), (200, "length"))
+        st, d = call_cmp(("a", EOS), max_tokens=2)
+        self.assertEqual((st, d["choices"][0]["finish_reason"]), (200, "stop"))
 
 
 if __name__ == "__main__":
