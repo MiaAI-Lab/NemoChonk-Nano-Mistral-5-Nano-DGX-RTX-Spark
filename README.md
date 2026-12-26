@@ -109,7 +109,7 @@ make -j$(nproc)
 make -j$(nproc) TARGET=spark     # DGX Spark (GB10, sm_121a)
 make -j$(nproc) TARGET=pro6000   # RTX PRO 6000 Blackwell (sm_120a)
 
-# Run GPU numerical parity & microbenchmark suite (33/33 suites, < 200 MiB VRAM):
+# Run host tests, then GPU numerical parity & microbenchmark suite (33/33 suites, < 200 MiB VRAM):
 make test
 ```
 
@@ -259,11 +259,7 @@ before any tool delta is sent. Ordinary automatic streaming stays incremental.
 Run the host tests without a GPU from the repository root.
 
 ```sh
-mkdir -p build
-c++ -std=c++17 -Iinclude tests/test_tool_choice.cpp -o build/test_tool_choice
-build/test_tool_choice
-c++ -std=c++17 -Iinclude tests/test_copy_draft.cpp -o build/test_copy_draft
-build/test_copy_draft
+make test-host
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 

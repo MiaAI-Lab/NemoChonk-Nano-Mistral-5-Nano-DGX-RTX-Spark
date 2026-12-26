@@ -1,5 +1,6 @@
 #include "nc_engine.h"
 #include "nc_kernels.cuh"
+#include "nc_prefill_chunk.h"
 #include "nc_weights.h"
 
 #include <algorithm>
@@ -15,6 +16,8 @@
 #include <string>
 
 namespace nc {
+
+static_assert(PREFILL_PAGE_TOKENS == KV_PAGE_TOKENS, "Prefill chunking must use the KV page size");
 
 // ============================================================================
 // KvPagePool (Round 7 Frontier 1: Dynamic Bundled 9-Layer Paged FP8 KV + IndexPage)
@@ -3804,6 +3807,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         std::chrono::steady_clock::time_point t_prefill_start;
         std::chrono::steady_clock::time_point t_decode_start;
         int prefill_pos = 0;
+        int turn_ckpt_pos = -1; // Prompt position of the [INST] turn-boundary checkpoint (-1 = none)
         int32_t cur_tok = 0;
         uint64_t rng_step = 42;
         bool prefill_done = false;
@@ -4197,6 +4201,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess->stats.cached_tokens = 0;
                     sess->mtp_synced = (max_mtp_k > 0);
                 }
+                if (paged_kv_enabled_) {
+                    sess->turn_ckpt_pos = turn_checkpoint_pos(sess->req.prompt_ids, sess->prefill_pos);
+                }
                 prompt_tokens_total_.fetch_add(
                     static_cast<uint64_t>(sess->stats.prompt_tokens), std::memory_order_relaxed);
 
@@ -4428,9 +4435,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     sess.req.prompt_ids.begin() + pos + cur_len);
                 sess.prefill_pos += cur_len;
 
-                if (paged_kv_enabled_ && sess.prefill_pos < prompt_len &&
-                    (sess.prefill_pos + chunk_sz >= prompt_len) &&
-                    (sess.prefill_pos % KV_PAGE_TOKENS == 0))
+                if (paged_kv_enabled_ &&
+                    is_intermediate_checkpoint(sess.prefill_pos, prompt_len, chunk_sz, sess.turn_ckpt_pos))
                 {
                     bool straddles_img = false;
                     std::vector<ImageSpanKey> pfx_spans;
@@ -4766,7 +4772,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 ? std::min(env_prefill_mixed_chunk, std::min(2048, weights_.rt.max_batch_tokens))
                 : weights_.rt.max_batch_tokens;
             int pos     = sess.prefill_pos;
-            int cur_len = std::min(chunk_sz, prompt_len - pos);
+            // Split right after the last [INST] so system-prompt prefixes get an exact hybrid GDP checkpoint.
+            int cur_len = paged_kv_enabled_
+                ? next_prefill_chunk_len(pos, prompt_len, chunk_sz, sess.turn_ckpt_pos)
+                : std::min(chunk_sz, prompt_len - pos);
 
             if (cur_len > 0) {
                 set_moe_prefill_allow_persist_l2(cnt_decoding == 0);
