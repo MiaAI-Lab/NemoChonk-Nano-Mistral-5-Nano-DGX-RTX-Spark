@@ -6,9 +6,34 @@ All notable changes to **NemoChonk Nano for DGX & RTX Spark (`nemochonk-engine`)
 
 ### Added
 - **Longer copy drafts (#22):** with one decoding session, a 12-token suffix match that follows a fully accepted copy now drafts 7 tokens instead of 3 (`NC_LONG_COPY`, `0` = previous behavior). The recurrent rollback buffers grow by about 26 MiB per slot, also when it is off. The long-context DSA scorer runs once per 4 rows of a lane, so 8-row steps stay on the Tensor Core path.
+- **Thinking budget (#19, #24):** a request's `thinking_budget`, or `NC_THINKING_BUDGET`, caps a reply's reasoning. At the cap the engine makes `[/THINK]` the next token (`src/engine.cu`), so the model answers. Off by default. Usage reports `completion_tokens_details.reasoning_tokens`.
+- **Continuing an assistant reply (#23):** (`continue_final_message`, or `add_generation_prompt: false`): a request that ends with an assistant message continues it, with no end of turn. A leading `<think>` block in it is the reasoning, closed by `</think>` or still open, as OpenAI-compatible gateways send it back. Such a request answered 500 (`Expected last role User or Tool`).
 
 ### Changed
 - **Batched loads in the wide-residual write/read/norm kernel (#27):** `wide_write_dual_read_rmsnorm_kernel` issues the loads of 6 columns together instead of one column at a time. Output bits are unchanged.
+
+### Fixed
+- **Replies without `max_tokens` stopped at 2,048 tokens (#14, #19, #31):** with `finish_reason` `"stop"`. Effort-high thinking spends that before answering. They now get the rest of the context window (or `NC_DEFAULT_MAX_TOKENS` / `NC_MAX_OUTPUT_TOKENS`), and a reply cut off by its cap reports `"length"`.
+- **Abandoned non-streamed requests kept generating (#19):** the server now checks the client every 5 s and ends the engine request once it has gone. This also removes the 600 s IPC timeout on queued non-streamed requests.
+- **Prompts that fill the context window (#19):** are answered 400 instead of reaching the engine.
+- **A system message after an assistant or tool turn answered 500 (#20):** (`Unexpected role 'system' after role 'assistant'`): mistral_common allows system messages only before the conversation's first reply. Such a message now goes in as a user turn that starts `[System instruction]`.
+- **Tool results sent as content parts reached the model as JSON (#20):** text parts are now joined, and images go to the vision encoder as Tekken v15 allows in tool results. User messages also read `input_text` parts, and a `null` user content no longer renders as `None`.
+- **A tool call without a result answered 500 (#20):** (`Not the same number of function calls and responses`), as after a client cancels a call. Such a call now gets the result `(no result: the call was not answered)`, and a `tool` message without `tool_call_id` takes the id of the next unanswered call.
+- **A tool defined without `parameters` answered 500 (#20):** (`Field required`). OpenAI makes `parameters` optional, so such tools now get an empty object schema.
+- **A tool with fields mistral_common does not define answered 500 (#20):** (`Extra inputs are not permitted`). Drops unknown function fields (such as BFCL's `response` schema).
+- **`reasoning_effort` was read only at the top level (#16, #20):** `chat_template_kwargs.reasoning_effort` and Responses-style `reasoning.effort` are now read after the top-level field.
+- **A non-streamed reply that spelled `[TOOL_CALLS]` in its text returned a phantom tool call (#20):** whole replies are now split on control-token ids, as the stream already was.
+- **A `[TOOL_CALLS]` token inside the reasoning took over a streamed reply (#20):** inside `[THINK]` the token now streams as reasoning.
+- **A tool call cut off by `max_tokens` reported `finish_reason` `"tool_calls"` (#20):** a reply that ends without the end-of-sequence token now reports `"length"`, with or without calls.
+- **A stream that failed after its first event ended without `[DONE]` (#20):** engine errors and early socket closes now end with an OpenAI-style `error` event and `data: [DONE]`. Non-streamed early closes return HTTP 500.
+- **Smaller HTTP fixes (#20, #23):** `content: null` beside tool calls, 32-bit masked seeds, fallback tokenizer error when tools are present, `temperature`/`top_p`/`min_p` `null` defaults, `parallel_tool_calls: false`, random unseeded seeds.
+- **Tool call ids repeated across replies (#23, #30):** calls without `[CALL_ID]` now get `call_` + 24 random hex digits.
+- **`tool_choice: "none"` answered 400 (#23):** tools stay in the prompt for prefix cache stability and `[TOOL_CALLS]` ends the reply with `finish_reason` `"stop"`.
+- **A POST to an unknown path answered 400 (#23):** path is now checked before reading the body, returning 404.
+- **FD reuse hang in `AsyncIpcWriter` (#24, #26):** erases the fd entry before `close()`, only if it still points to that connection, and ignores stale events on closed connections.
+- **Unreadable image silently dropped (#24):** engine now replies with an error event instead of shifting subsequent image embeddings; HTTP server surfaces it as HTTP 500 or SSE `error` event + `[DONE]`.
+- **Single-request engine thinking budget (#24):** eliminates double-prefill of reasoning on budget hits; removes `cached_tokens` clamping to prompt length.
+- **Reasoning kept within tool loops (#25):** assistant turns after the last user turn keep `reasoning_content` / `reasoning` as a closed think block (user reminders after tool results remain inside the loop); earlier turns drop reasoning.
 
 ## v1.03 — 2026-12-23
 

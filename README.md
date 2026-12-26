@@ -205,6 +205,8 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `API_KEY` | *(unset)* | Optional opt-in Bearer token for `/v1/*` endpoints (keyless when unset) |
 | `NC_ALLOW_LOCAL_IMAGES` | `0` | Opt-in to allow local filesystem image paths in `image_url` |
 | `NC_ALLOW_REMOTE_IMAGES` | `1` | Allow fetching `http://`/`https://` URLs in `image_url` (`0` to disable) |
+| `NC_THINKING_BUDGET` | `0` | Most reasoning tokens a reply may think before `[/THINK]` is inserted and it answers (`0`: no limit). A request's `thinking_budget` field overrides it |
+| `NC_DEFAULT_MAX_TOKENS` | *(unset)* | Reply cap for requests that send no `max_tokens` (unset: the rest of the context window) |
 | `NC_W2_KMAJOR` | `1` | Single-copy `W2StripeK32` sparse ReLU² MoE W2 |
 | `NC_DSA_SHARED_PREFIX` | `1` | CUDA-graph-safe 4-query shared-prefix DSA scorer |
 | `NC_DSA_DENSE_BQ4` | `1` | Dense causal `BQ=4` Flash-MQA prefill (`exp2f`, `L2::256B`) |
@@ -249,8 +251,9 @@ The engine masks the next token through the function name and argument marker.
 The header counts toward the completion budget and starts immediately, skipping
 free-form reasoning. Speculative decoding resumes for arguments. The server
 checks that arguments form a complete JSON object. Validate them against the
-function schema before execution. Strict function schemas in forced mode,
-`tool_choice: "none"` and JSON response formats return HTTP 400.
+function schema before execution. Strict function schemas in forced mode
+and JSON response formats return HTTP 400. `tool_choice: "none"` keeps the
+tools in the prompt and ends the reply at a call.
 
 Forced streams wait for the full call before emitting the tool delta, finish
 event with usage and `[DONE]`. Invalid or truncated calls return HTTP 502
@@ -262,6 +265,9 @@ Run the host tests without a GPU from the repository root.
 make test-host
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
+
+`tests/test_conversations.py` encodes prompts with the real Tekken v15 tokenizer, so it reads `tekken.json` from
+`MODEL_DIR` (default: `DEFAULT_MODEL_DIR` in `scripts/config.sh`) and skips when the file is missing.
 
 ## Credits
 

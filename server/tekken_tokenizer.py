@@ -98,6 +98,52 @@ def preprocess_pixtral_fallback(
     return new_h, new_w, bytes(out)
 
 
+def new_call_id() -> str:
+    """An id for a call the model wrote without `[CALL_ID]`. Clients key tool results by id across the whole
+    conversation, so numbering calls from 0 in each reply gave every reply's first call the same id."""
+    return f"call_{uuid.uuid4().hex[:24]}"
+
+
+def split_think_prefix(content: str) -> tuple[str | None, bool, str]:
+    """`(thinking, closed, text)` of a partial assistant reply that a client asks to continue. A reply that starts
+    with `<think>` carries its reasoning as text, the way OpenAI-compatible gateways send it back; without a
+    `</think>` the reasoning is still open."""
+    stripped = content.lstrip()
+    if not stripped.startswith("<think>"):
+        return None, True, content
+    inner = stripped[len("<think>"):]
+    if "</think>" not in inner:
+        return inner.lstrip("\n"), False, ""
+    thinking, text = inner.split("</think>", 1)
+    return thinking.strip("\n"), True, text.lstrip("\n")
+
+
+def pair_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give every tool call a result before the conversation moves on, as mistral_common requires.
+
+    A tool message without `tool_call_id` takes the next unanswered call's id. A call left unanswered when a user,
+    assistant or system message follows, as after a client cancels a call, gets a result saying so.
+    """
+    out: list[dict[str, Any]] = []
+    pending: list[str] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "tool":
+            if not m.get("tool_call_id") and pending:
+                m = {**m, "tool_call_id": pending[0]}
+            if m.get("tool_call_id") in pending:
+                pending.remove(m["tool_call_id"])
+        else:
+            out.extend({"role": "tool", "tool_call_id": cid, "content": "(no result: the call was not answered)"}
+                       for cid in pending)
+            pending = []
+            if role == "assistant":
+                pending = [str(tc.get("id") or f"call_{ci}") for ci, tc in enumerate(m.get("tool_calls") or [])
+                           if isinstance(tc, dict)]
+        out.append(m)
+    return out
+
+
 class TekkenTokenizer:
     def __init__(self, model_dir: str) -> None:
         self.model_dir = model_dir
@@ -145,15 +191,26 @@ class TekkenTokenizer:
             if raw not in self.bytes_to_id:
                 self.bytes_to_id[raw] = rank
 
+    def special_id(self, token_str: str) -> int:
+        """The id of a control token such as `[THINK]`."""
+        if self._mc_tok is not None:
+            return self._mc_tok.instruct_tokenizer.tokenizer.get_special_token(token_str)
+        return self.special_by_str[token_str]
+
     def encode_chat(
         self,
         messages: list[dict[str, Any]],
         reasoning_effort: str = "high",
         tools: list[dict[str, Any]] | None = None,
+        continue_final: bool = False,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
-        """Return `(token_ids, preprocessed_images)` where each image is `(H, W, chw_f32_bytes)`."""
+        """Return `(token_ids, preprocessed_images)` where each image is `(H, W, chw_f32_bytes)`.
+
+        With `continue_final`, a final assistant message is a prefix the model continues, with no end of turn."""
         if self._mc_tok is not None:
-            return self._encode_chat_mistral_common(messages, reasoning_effort, tools)
+            return self._encode_chat_mistral_common(messages, reasoning_effort, tools, continue_final)
+        if tools or any(m.get("role") == "tool" or m.get("tool_calls") for m in messages):
+            raise ValueError("tool calls need mistral_common, the fallback template has none (run ./scripts/setup_wsl.sh)")
         return self._encode_chat_fallback(messages)
 
     def _encode_chat_mistral_common(
@@ -161,7 +218,9 @@ class TekkenTokenizer:
         messages: list[dict[str, Any]],
         reasoning_effort: str,
         tools: list[dict[str, Any]] | None,
+        continue_final: bool = False,
     ) -> tuple[list[int], list[tuple[int, int, bytes]]]:
+        from mistral_common.protocol.instruct.chunk import ThinkChunk  # type: ignore
         from mistral_common.protocol.instruct.messages import (  # type: ignore
             AssistantMessage,
             ImageChunk,
@@ -173,8 +232,29 @@ class TekkenTokenizer:
         from mistral_common.protocol.instruct.request import ChatCompletionRequest  # type: ignore
         from mistral_common.protocol.instruct.tool_calls import FunctionCall, ToolCall  # type: ignore
 
+        def content_chunks(parts: list[Any]) -> list[Any]:
+            chunks = []
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype in ("text", "input_text"):
+                    chunks.append(TextChunk(text=part.get("text", "")))
+                elif ptype == "image_url":
+                    img_url = part.get("image_url", {})
+                    url_str = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
+                    chunks.append(ImageChunk(image=load_pil_image(url_str)))
+            return chunks
+
         mc_msgs = []
-        for m in messages:
+        paired = pair_tool_results(messages)
+        # Assistant turns after the conversation's last user turn keep their reasoning (reasoning_content or reasoning),
+        # as Anthropic keeps thinking within a tool loop and drops it across user turns. A user message right after
+        # tool results belongs to that loop (clients add text such as reminders beside their results). Without this a
+        # model that always thinks lost its reasoning after every tool call and started its analysis over
+        turn_start = max((i for i, x in enumerate(paired)
+                          if x.get("role") == "user" and not (i and paired[i - 1].get("role") == "tool")), default=-1)
+        for mi, m in enumerate(paired):
             role = m.get("role", "user")
             content = m.get("content", "")
             if role == "system":
@@ -182,6 +262,11 @@ class TekkenTokenizer:
                     content = "\n".join(
                         p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
                     )
+                if any(isinstance(x, (AssistantMessage, ToolMessage)) for x in mc_msgs):
+                    # mistral_common rejects a system message after an assistant or tool turn, and Tekken has no
+                    # in-conversation system block, so it goes in as a marked user turn
+                    mc_msgs.append(UserMessage(content=f"[System instruction]\n{content}"))
+                    continue
                 mc_msgs.append(SystemMessage(content=content))
             elif role == "assistant":
                 if isinstance(content, list):
@@ -212,36 +297,51 @@ class TekkenTokenizer:
                 # (e.g. a turn cancelled after reasoning tokens, before any text). Skip them.
                 if not str(content).strip() and not mc_tcs:
                     continue
+                if continue_final and mi == len(paired) - 1 and not mc_tcs:
+                    thinking, closed, text = split_think_prefix(str(content))
+                    if thinking is not None:
+                        parts: list[Any] = [ThinkChunk(thinking=thinking, closed=closed)]
+                        content = parts + [TextChunk(text=text)] if closed and text else parts
+                    mc_msgs.append(AssistantMessage(content=content, prefix=True))
+                    continue
+                reasoning = m.get("reasoning_content") or m.get("reasoning")
+                if mi > turn_start and isinstance(reasoning, str) and reasoning.strip():
+                    parts = [ThinkChunk(thinking=reasoning, closed=True)]
+                    content = parts + [TextChunk(text=str(content))] if str(content).strip() else parts
                 mc_msgs.append(AssistantMessage(content=content, tool_calls=mc_tcs))
             elif role == "tool":
+                if isinstance(content, list):
+                    chunks = content_chunks(content)
+                    has_image = any(isinstance(c, ImageChunk) for c in chunks)
+                    content = chunks if has_image else "".join(c.text for c in chunks)
+                elif content is None:
+                    content = ""
                 mc_msgs.append(
                     ToolMessage(
-                        content=content if isinstance(content, str) else json.dumps(content),
+                        content=content if isinstance(content, (str, list)) else json.dumps(content),
                         tool_call_id=m.get("tool_call_id", "call_0"),
                         name=m.get("name", "tool"),
                     )
                 )
             else:
                 if isinstance(content, list):
-                    chunks = []
-                    for part in content:
-                        if not isinstance(part, dict):
-                            continue
-                        ptype = part.get("type")
-                        if ptype == "text":
-                            chunks.append(TextChunk(text=part.get("text", "")))
-                        elif ptype == "image_url":
-                            img_url = part.get("image_url", {})
-                            url_str = img_url.get("url", "") if isinstance(img_url, dict) else str(img_url)
-                            pil_img = load_pil_image(url_str)
-                            chunks.append(ImageChunk(image=pil_img))
-                    mc_msgs.append(UserMessage(content=chunks))
+                    mc_msgs.append(UserMessage(content=content_chunks(content)))
                 else:
-                    mc_msgs.append(UserMessage(content=str(content)))
+                    mc_msgs.append(UserMessage(content="" if content is None else str(content)))
 
         req_kwargs: dict[str, Any] = {"messages": mc_msgs}
         if tools:
-            req_kwargs["tools"] = tools
+            # OpenAI makes `parameters` optional, mistral_common requires it. mistral_common also refuses fields it
+            # does not define, which OpenAI ignores: BFCL sends each function's `response` schema
+            no_args = {"type": "object", "properties": {}}
+            fn_keys = ("name", "description", "parameters", "strict")
+            req_kwargs["tools"] = [
+                {"type": t.get("type", "function"),
+                 "function": {**{k: v for k, v in t["function"].items() if k in fn_keys},
+                              "parameters": t["function"].get("parameters") or no_args}}
+                if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+                for t in tools
+            ]
 
         # Map OpenAI reasoning_effort values ("none", "medium", "xhigh", etc.) to Tekken v15's ['low', 'high', 'max']
         eff_map = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
@@ -322,8 +422,8 @@ class TekkenTokenizer:
 
     def forced_tool(self, choice: Any, tools: Any) -> ForcedTool | None:
         """Build allowed v15 token paths for a mandatory function call."""
-        if choice in (None, "auto"):
-            return None
+        if choice in (None, "auto", "none"):
+            return None  # "none" keeps the tools in the prompt and stops the reply at [TOOL_CALLS] (http_server.py)
         if choice != "required" and not (
             isinstance(choice, dict) and choice.get("type") == "function"
             and isinstance(choice.get("function"), dict)
@@ -363,6 +463,62 @@ class TekkenTokenizer:
         if len(paths) != len(names) or any(not 1 <= len(path) <= 64 for path in paths):
             raise ValueError("Function names must encode to distinct paths of 1 to 64 tokens.")
         return ForcedTool(paths, start, args)
+
+    def split_reply(self, ids: list[int]) -> tuple[str | None, str, list[dict[str, Any]]]:
+        """`split_reasoning_and_tools` on token ids: only the control tokens mark reasoning and calls, so a reply
+        that spells `[TOOL_CALLS]` in its text keeps it as text, and a call token inside reasoning stays reasoning."""
+        think, end, calls, args, call_id = (
+            self.special_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
+        )
+        reasoning_ids: list[int] | None = None
+        content_ids: list[int] = []
+        segs: list[dict[str, Any]] = []
+        part = content_ids
+        for t in ids:
+            if t == think and reasoning_ids is None and not segs:
+                reasoning_ids = part = []
+            elif reasoning_ids is not None and part is reasoning_ids:
+                if t == end:
+                    part = content_ids
+                else:
+                    part.append(t)
+            elif t == calls:
+                segs.append({"name": [], "id": [], "args": [], "has_args": False})
+                part = segs[-1]["name"]
+            elif segs and t == call_id and part is segs[-1]["name"]:
+                part = segs[-1]["id"]
+            elif segs and t == args and not segs[-1]["has_args"]:
+                segs[-1]["has_args"] = True
+                part = segs[-1]["args"]
+            else:
+                part.append(t)
+
+        def text(x: list[int]) -> str:
+            return self.decode_ids(x, skip_special=False).strip()
+
+        reasoning = text(reasoning_ids) if reasoning_ids is not None else None
+        tool_calls: list[dict[str, Any]] = []
+        if segs and not any(seg["has_args"] for seg in segs):
+            # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
+            _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(segs[0]["name"]))
+            return reasoning, text(content_ids), tool_calls
+        decoder = json.JSONDecoder()
+        for ci, seg in enumerate(segs):
+            name, args_str = text(seg["name"]), text(seg["args"])
+            if not name or not seg["has_args"]:
+                continue
+            try:
+                args_out = json.dumps(decoder.raw_decode(args_str)[0])
+            except ValueError:
+                args_out = args_str or "{}"
+            tool_calls.append(
+                {
+                    "id": text(seg["id"]) or new_call_id(),
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_out},
+                }
+            )
+        return reasoning, text(content_ids), tool_calls
 
     def encode_text(self, text: str) -> list[int]:
         if self._mc_tok is not None:
@@ -489,7 +645,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                 if not seg or "[ARGS]" not in seg:
                     continue
                 head, args_raw = seg.split("[ARGS]", 1)
-                call_id = f"call_{ci}"
+                call_id = new_call_id()
                 if "[CALL_ID]" in head:
                     name_part, id_part = head.split("[CALL_ID]", 1)
                     name = name_part.strip()
@@ -529,7 +685,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                             args = json.dumps(args)
                         tool_calls.append(
                             {
-                                "id": call.get("id", f"call_{ci}"),
+                                "id": call.get("id") or new_call_id(),
                                 "type": "function",
                                 "function": {
                                     "name": call.get("name", ""),

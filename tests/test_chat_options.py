@@ -18,12 +18,13 @@ TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"typ
 NAMED = {"type": "function", "function": {"name": "lookup"}}
 SECOND = {"type": "function", "function": {"name": "calculator", "parameters": {"type": "object"}}}
 START, ARGS, CALL_ID, EOS = 701, 702, 703, 704
-MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID}
+MARKERS = {"[TOOL_CALLS]": START, "[ARGS]": ARGS, "[CALL_ID]": CALL_ID, "[THINK]": 705, "[/THINK]": 706}
 
 
 class ChatOptionsTest(unittest.TestCase):
     def post(self, pieces=("ok",), *, done=True, confirmed=True, fallback=False, **options):
         self.engine = Mock()
+        self.engine.health.return_value = {"max_seq_len": 4096}
         # Use the real forced-tool logic without loading the model vocabulary.
         self.tokenizer = TekkenTokenizer.__new__(TekkenTokenizer)
         self.tokenizer.eos_id = EOS
@@ -40,7 +41,8 @@ class ChatOptionsTest(unittest.TestCase):
         events = [{"token": i if isinstance(piece, str) else piece} for i, piece in enumerate(pieces)]
         if done:
             events.append({"done": True, "tool_header": confirmed, "generated_tokens": len(pieces), "cached_tokens": 7})
-        self.engine.stream_tokens.return_value = events
+        # EngineClient.stream_tokens is a generator; the server closes it to end an engine request.
+        self.engine.stream_tokens.side_effect = lambda *args, **kwargs: (ev for ev in events)
         messages = [{"role": "user", "content": "Hello"}]
         body = json.dumps({"model": "test", "messages": messages, **options}).encode()
         request = (
@@ -136,7 +138,8 @@ class ChatOptionsTest(unittest.TestCase):
                 status, _, _ = self.post(output, messages=messages, tools=tools, tool_choice=mode)
                 self.assertEqual(status, 200)
                 self.tokenizer.encode_chat.assert_called_once_with(
-                    messages, reasoning_effort="high", tools=[archive] if mode == choice else tools)
+                    messages, reasoning_effort="high", tools=[archive] if mode == choice else tools,
+                    continue_final=False)
                 if mode == choice:
                     req = self.engine.stream_tokens.call_args.args[0]
                     self.assertEqual(req["tool_header_ids"], [START, *b"lookup_archive", ARGS])
@@ -185,7 +188,7 @@ class ChatOptionsTest(unittest.TestCase):
             self.assertEqual(status, 502)
 
     def test_other_unsupported_tool_choices(self):
-        for choice in ("none", "invalid", {}, [], False):
+        for choice in ("invalid", {}, [], False):
             self.assert_rejected("tool_choice", choice)
 
     def test_unsupported_response_formats(self):
@@ -202,7 +205,7 @@ class ChatOptionsTest(unittest.TestCase):
                 self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], "ok")
 
     def test_auto_still_streams_tool_calls(self):
-        pieces = ("[TOOL_CALLS]", "lookup", "[ARGS]", '{"id":', "42}")
+        pieces = ("[TOOL_CALLS]", "lookup", "[ARGS]", '{"id":', "42}", EOS)
         status, content_type, payload = self.post(pieces, stream=True, tools=TOOLS, tool_choice="auto")
         self.assertEqual(status, 200)
         self.assertEqual(content_type, "text/event-stream")
